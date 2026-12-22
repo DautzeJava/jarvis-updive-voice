@@ -4,10 +4,12 @@ Always-listening, low-latency, **anti-hallucination** hands-free voice assistant
 - **`openWakeWord`** (local offline ONNX wake-word detection — *"Hey Jarvis"*)
 - **Persistent 16 kHz microphone stream** (always open, thread-safe audio buffers, laptop speaker echo gating)
 - **Gemini 4 Live API (`gemini-4-live`)** — real-time bidirectional full-duplex audio + screen vision over WebSockets with **`ContextWindowCompression`** + **`SessionResumption`** (no 2-minute disconnects or context loss!)
-- **Zero-Hallucination Execution Engine**:
-  - Explicit **`BLOCKING`** tool declarations on every desktop/file tool so Gemini MUST wait for real execution receipts before answering
-  - **Ground-Truth Post-Action Verification** (`active_window` before/after, `window_changed`, `screen_delta_pct`, and immediate fresh desktop screenshot pushed right after every action)
-  - **Runtime Hallucination Guard** that intercepts action claims made with 0 real tool calls and injects an immediate corrective turn
+- **Zero-Hallucination Native-API-First Engine (`tools/` package)**:
+  - Single-source-of-truth **`ToolRegistry`** (`tools/registry.py`) exposing **21 explicit `BLOCKING` native Windows APIs** (zero overlap, no blind GUI clicking!)
+  - **Windows Core Audio (`pycaw`)** (`tools/system_control.py`): exact 0–100% master & per-app volume, mute/unmute, WMI/DDC-CI brightness, media playback (`VK_MEDIA_*`), and factual telemetry with verified before/after readback
+  - **PDF & Document Intelligence (`PyMuPDF` + COM `IUIAutomation`)** (`tools/document_control.py`): sub-20 ms accent-insensitive PDF TOC/full-text search, direct `#page=N` viewer launch via `AssocQueryStringW('.pdf')` (Opera GX, Edge, Chrome, Firefox, SumatraPDF, Acrobat), direct UIA page jumps, AZERTY-safe zoom (`VK_ADD`/`VK_SUBTRACT`/`VK_NUMPAD0`), and Unicode `Ctrl+F`
+  - **Calibrated Smooth Scrolling & Browser/Window Control** (`tools/browser_window.py` + `tools/win32_input.py`): 64-bit Win32 `SendInput` `WHEEL_DELTA=120` smooth pulses centered on the target window, pixel-perfect DWM window snapping (`snap_left`/`snap_right`), and browser-verified tab controls
+  - **Runtime `TurnActionGuard` + Native-First Policy** (`tools/guardrails.py`): intercepts zero-tool claims, read-only bypasses, domain mismatches, and failed-receipt contradictions, and blocks `keyboard_action` volume/media workarounds
 - **[UpDive](https://github.com/DrCarmine/UpDive-Skydive-Antigravity) Desktop Bridge** — full Windows PC control (apps, windows, UI Automation tree, mouse/keyboard, glowing visual overlay & annotations), plus a hardened pure-Python fallback engine
 - **Hybrid Instant File & App Navigator (`file_navigator.py`)** — sub-50 ms accent- & typo-tolerant `rapidfuzz` search over Windows Known Folders, Start Menu apps, Recent items, and automatic **Voidtools Everything (`es.exe`)** acceleration
 - **Native Windows Executable & Startup Popup (`launcher/JarvisLauncher.cs` → `Jarvis.exe`)** — lightweight (~60 KB) native C# WinForms launcher with single-instance OS mutex, Win32 Job Object cleanup, System Tray mode switcher, and a sleek dark Windows 11 startup confirmation popup

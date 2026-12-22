@@ -35,6 +35,7 @@ import pyperclip
 from PIL import Image as PILImage
 
 from file_navigator import FastFileNavigator
+from tools.registry import ToolRegistry
 
 IPC_HOST = "127.0.0.1"
 IPC_PORT = 47621
@@ -438,6 +439,7 @@ class UpDiveDesktopBridge:
                 self.engine = FallbackDesktopEngine(on_cursor_event=_on_cursor)
         else:
             self.engine = FallbackDesktopEngine(on_cursor_event=_on_cursor)
+        self.registry = ToolRegistry(self)
 
     def start_overlay(self) -> bool:
         if not self.overlay:
@@ -576,117 +578,5 @@ class UpDiveDesktopBridge:
         return result
 
     def execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Dispatch a tool call with strict kwarg normalization, STOP checks, and post-action verification."""
-        stop_reason = self.check_user_stop()
-        if stop_reason:
-            return {"ok": False, "verified": False, "stopped": True, "error": stop_reason}
-
-        try:
-            # --- Read-only navigation & info tools ---
-            if name == "search_files":
-                kw = self._clean_kwargs(args, {"query", "file_type", "folder", "limit"})
-                return self.navigator.search_files(**kw)
-            if name == "list_directory":
-                kw = self._clean_kwargs(args, {"path_or_shortcut", "limit"})
-                return self.navigator.list_directory(**kw)
-            if name == "get_recent_files":
-                kw = self._clean_kwargs(args, {"limit", "file_type"})
-                return self.navigator.get_recent_files(**kw)
-            if name == "refresh_file_index":
-                return self.navigator.rebuild_index()
-            if name == "get_screen_info":
-                res = self.engine.get_screen_info()
-                if isinstance(res, dict):
-                    res.setdefault("ok", True)
-                return res
-            if name == "list_windows":
-                kw = self._clean_kwargs(args, {"include_minimized"})
-                res = self.engine.list_windows(**kw)
-                if isinstance(res, dict):
-                    res.setdefault("ok", True)
-                return res
-            if name == "inspect_ui_tree":
-                kw = self._clean_kwargs(args, {"hwnd", "max_depth", "max_elements"})
-                res = self.engine.inspect_ui_tree(**kw)
-                if isinstance(res, dict):
-                    res.setdefault("ok", "error" not in res)
-                return res
-            if name == "wait":
-                kw = self._clean_kwargs(args, {"seconds"})
-                return self.engine.wait(**kw)
-            if name == "draw_annotation":
-                kw = self._clean_kwargs(
-                    args, {"kind", "x", "y", "width", "height", "to_x", "to_y", "label", "color", "duration"}
-                )
-                return self.draw_annotation(**kw)
-            if name == "clear_annotations":
-                return self.clear_annotations()
-
-            # --- Verified Launch / Open tools ---
-            if name == "open_file_or_folder":
-                before_fg = _get_foreground_window_info()
-                kw = self._clean_kwargs(args, {"query_or_path", "file_type", "folder", "reveal_in_explorer"})
-                res = self.navigator.open_file_or_folder(**kw)
-                return self._verify_launch_or_open(before_fg, res)
-
-            if name == "find_and_launch_app":
-                before_fg = _get_foreground_window_info()
-                kw = self._clean_kwargs(args, {"app_name"})
-                res = self.navigator.find_and_launch_app(**kw)
-                return self._verify_launch_or_open(before_fg, res)
-
-            if name == "launch_app":
-                before_fg = _get_foreground_window_info()
-                kw = self._clean_kwargs(args, {"command", "args", "wait_seconds"})
-                res = self.engine.launch_app(**kw)
-                if isinstance(res, dict):
-                    res.setdefault("ok", "error" not in res)
-                return self._verify_launch_or_open(before_fg, res)
-
-            if name == "web_search":
-                before_fg = _get_foreground_window_info()
-                kw = self._clean_kwargs(args, {"query", "site"})
-                res = self.navigator.web_search(**kw)
-                return self._verify_launch_or_open(before_fg, res, wait_max=1.0)
-
-            # --- Verified GUI Interaction tools (with UpDive signature adaptation!) ---
-            if name == "focus_window":
-                before_fg = _get_foreground_window_info()
-                before_thumb = _capture_thumbnail_gray()
-                kw = self._clean_kwargs(args, {"title_substring", "hwnd", "action"})
-                res = self.engine.focus_window(**kw)
-                if isinstance(res, dict):
-                    res.setdefault("ok", "error" not in res)
-                return self._verify_gui_action(before_fg, before_thumb, res)
-
-            if name == "mouse_action":
-                before_fg = _get_foreground_window_info()
-                before_thumb = _capture_thumbnail_gray()
-                kw = self._clean_kwargs(
-                    args, {"action", "x", "y", "button", "clicks", "amount", "scroll_amount", "to_x", "to_y", "duration"}
-                )
-                # Critical signature fix: UpDive DesktopEngine expects 'scroll_amount', NOT 'amount'!
-                if self.using_updive and "amount" in kw:
-                    kw["scroll_amount"] = kw.pop("amount")
-                res = self.engine.mouse_action(**kw)
-                if isinstance(res, dict):
-                    res.setdefault("ok", "error" not in res)
-                return self._verify_gui_action(before_fg, before_thumb, res)
-
-            if name == "keyboard_action":
-                before_fg = _get_foreground_window_info()
-                before_thumb = _capture_thumbnail_gray()
-                kw = self._clean_kwargs(args, {"action", "text", "key", "keys", "use_clipboard"})
-                # Critical signature fix: UpDive DesktopEngine expects 'keys=[key]' for press_key, NOT 'key'!
-                if self.using_updive and "key" in kw:
-                    single_key = kw.pop("key")
-                    if "keys" not in kw:
-                        kw["keys"] = [single_key]
-                res = self.engine.keyboard_action(**kw)
-                if isinstance(res, dict):
-                    res.setdefault("ok", "error" not in res)
-                return self._verify_gui_action(before_fg, before_thumb, res)
-
-            return {"ok": False, "verified": False, "error": f"Outil inconnu : {name}"}
-        except Exception as exc:
-            return {"ok": False, "verified": False, "error": f"{type(exc).__name__}: {exc}"}
+        """Delegate all tool executions through the unified ToolRegistry."""
+        return self.registry.execute(name, args)
