@@ -76,8 +76,105 @@ def play_chime_async(kind: str) -> None:
 
 
 def build_desktop_tool_declarations() -> list[types.FunctionDeclaration]:
-    """Declare UpDive Windows desktop-control & session tools for Gemini 4 Live."""
+    """Declare fast file/app navigation, UpDive desktop-control & session tools for Gemini 4 Live."""
     return [
+        types.FunctionDeclaration(
+            name="search_files",
+            description=(
+                "Instantly fuzzy-search files and folders on the user's PC (Desktop, Documents, Downloads, "
+                "OneDrive, UV courses, etc., plus Everything CLI if installed). Accent- and typo-tolerant."
+            ),
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "query": {"type": "STRING", "description": "Keywords, file name, course name, or topic (e.g. 'algebre', 'chimie pdf', 'cv')."},
+                    "file_type": {
+                        "type": "STRING",
+                        "description": "Optional filter: 'pdf', 'doc', 'word', 'excel', 'ppt', 'slides', 'image', 'video', 'code', 'folder', or extension like 'py'.",
+                    },
+                    "folder": {
+                        "type": "STRING",
+                        "description": "Optional folder filter or shortcut: 'desktop', 'bureau', 'documents', 'downloads', 'telechargements', 'uv', or a path.",
+                    },
+                    "limit": {"type": "INTEGER", "description": "Maximum number of results (default 8)."},
+                },
+                "required": ["query"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="open_file_or_folder",
+            description=(
+                "Open a file or folder directly with Windows default app in <50 ms. Accepts either an exact path, "
+                "a folder shortcut ('bureau', 'documents', 'downloads', 'uv'), or a natural spoken search query "
+                "(e.g. 'cours algebre', 'revision hub'). Automatically opens the best match or returns candidates if ambiguous."
+            ),
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "query_or_path": {"type": "STRING", "description": "File/folder name, spoken query, shortcut, or full path."},
+                    "file_type": {"type": "STRING", "description": "Optional filter: 'pdf', 'doc', 'folder', 'image', etc."},
+                    "folder": {"type": "STRING", "description": "Optional folder scope (e.g. 'bureau', 'documents', 'uv')."},
+                    "reveal_in_explorer": {
+                        "type": "BOOLEAN",
+                        "description": "If true, highlight the file inside Windows Explorer instead of opening it.",
+                    },
+                },
+                "required": ["query_or_path"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="list_directory",
+            description="List folders and files inside a directory or shortcut ('bureau', 'documents', 'downloads', 'uv', or any full path), sorted by folders and most recent.",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "path_or_shortcut": {"type": "STRING", "description": "Folder shortcut or full path (default 'desktop')."},
+                    "limit": {"type": "INTEGER"},
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="get_recent_files",
+            description="Return the most recently modified files across the user's PC (optionally filtered by file_type like 'pdf' or 'doc').",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "limit": {"type": "INTEGER"},
+                    "file_type": {"type": "STRING"},
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="find_and_launch_app",
+            description=(
+                "Fuzzy-find and launch any installed Windows application by spoken name "
+                "(Start Menu shortcuts, aliases like 'calculatrice', 'parametres', 'opera', 'vs code', 'notion', 'anki', 'word', 'chrome')."
+            ),
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "app_name": {"type": "STRING", "description": "Spoken or partial application name."},
+                },
+                "required": ["app_name"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="web_search",
+            description="Open a web search directly in the default browser (supports site='google', 'youtube', 'wikipedia', 'github', 'maps', 'scholar', 'reddit', 'amazon').",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "query": {"type": "STRING", "description": "Search query."},
+                    "site": {"type": "STRING", "description": "Target site (default 'google')."},
+                },
+                "required": ["query"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="refresh_file_index",
+            description="Immediately refresh the local file and app index if a brand-new file was just created or downloaded.",
+            parameters={"type": "OBJECT", "properties": {}},
+        ),
         types.FunctionDeclaration(
             name="get_screen_info",
             description="Return monitor resolutions/bounds, active window, and current cursor position.",
@@ -380,12 +477,21 @@ class JarvisLiveAssistant:
             f"(origine {primary['left']},{primary['top']}).\n"
             "Règles impératives :\n"
             "1. Réponds TOUJOURS en français naturel, direct et concis (1 à 2 phrases courtes à l'oral).\n"
-            "2. Tu vois l'écran en temps réel et tu peux contrôler directement le PC avec tes outils "
-            "(ouvrir des apps, gérer les fenêtres, inspecter l'interface Windows, cliquer, taper au clavier, annoter l'écran).\n"
-            "3. Avant de cliquer sur un élément précis, privilégie list_windows ou inspect_ui_tree pour obtenir les coordonnées exactes.\n"
-            "4. Demande TOUJOURS une confirmation orale claire avant toute action irréversible "
+            "2. POUR OUVRIR OU CHERCHER UN FICHIER, DOSSIER, APP OU RECHERCHE WEB : n'essaie JAMAIS de cliquer dans "
+            "l'Explorateur Windows ni d'utiliser Win+S ! Utilise TOUJOURS en priorité tes outils directs ultra-rapides :\n"
+            "   - open_file_or_folder : ouvre directement un fichier ou dossier par nom approximatif ou raccourci ('bureau', 'documents', 'telechargements', 'uv').\n"
+            "   - search_files : recherche floue instantanée (tolère les accents et fautes) avec filtre optionnel file_type / folder.\n"
+            "   - list_directory : explore le contenu d'un dossier.\n"
+            "   - get_recent_files : retrouve immédiatement les derniers fichiers modifiés.\n"
+            "   - find_and_launch_app : lance n'importe quelle application installée (Menu Démarrer + alias Windows).\n"
+            "   - web_search : lance une recherche Google, YouTube, Wikipedia, GitHub, Maps directement dans le navigateur.\n"
+            "3. Utilise list_windows / inspect_ui_tree / mouse_action / keyboard_action uniquement pour agir à l'intérieur "
+            "d'une application déjà ouverte ou manipuler des fenêtres.\n"
+            "4. Si open_file_or_folder renvoie ambiguous=True avec plusieurs candidats, cite brièvement les 2 ou 3 meilleurs choix "
+            "et demande à l'utilisateur lequel ouvrir.\n"
+            "5. Demande TOUJOURS une confirmation orale claire avant toute action irréversible "
             "(supprimer des fichiers, envoyer un email/message, valider un achat, modifier des paramètres de sécurité).\n"
-            "5. Si l'utilisateur dit 'au revoir Jarvis', 'mets-toi en veille', 'pause' ou 'dors', "
+            "6. Si l'utilisateur dit 'au revoir Jarvis', 'mets-toi en veille', 'pause' ou 'dors', "
             "dis un très court au revoir et appelle l'outil enter_standby."
         )
 

@@ -29,6 +29,8 @@ import pyautogui
 import pyperclip
 from PIL import Image as PILImage
 
+from file_navigator import FastFileNavigator
+
 IPC_HOST = "127.0.0.1"
 IPC_PORT = 47621
 
@@ -291,6 +293,7 @@ class UpDiveDesktopBridge:
         self.updive_dir = _find_updive_dir()
         self.overlay = UpDiveOverlayClient(self.updive_dir) if enable_overlay else None
         self.using_updive = False
+        self.navigator = FastFileNavigator()
 
         def _on_cursor(x: int, y: int, kind: str) -> None:
             if self.overlay:
@@ -350,6 +353,20 @@ class UpDiveDesktopBridge:
         """Dispatch a Gemini function call to the underlying desktop engine."""
         try:
             self.clear_stop()
+            if name == "search_files":
+                return self.navigator.search_files(**args)
+            if name == "open_file_or_folder":
+                return self.navigator.open_file_or_folder(**args)
+            if name == "list_directory":
+                return self.navigator.list_directory(**args)
+            if name == "get_recent_files":
+                return self.navigator.get_recent_files(**args)
+            if name == "find_and_launch_app":
+                return self.navigator.find_and_launch_app(**args)
+            if name == "web_search":
+                return self.navigator.web_search(**args)
+            if name == "refresh_file_index":
+                return self.navigator.rebuild_index()
             if name == "get_screen_info":
                 return self.engine.get_screen_info()
             if name == "list_windows":
