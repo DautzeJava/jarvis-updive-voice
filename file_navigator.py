@@ -1,17 +1,18 @@
-"""Ultra-fast Windows file, folder, and application navigator for Jarvis.
+"""Ultra-fast, hardened Windows file, folder, and application navigator for Jarvis.
 
-Combines three complementary search layers for sub-50ms voice navigation:
+Combines three complementary layers for sub-50ms voice navigation:
 1. Voidtools Everything CLI ('es.exe') when installed — full-disk NTFS MFT search in < 20 ms.
-2. Persistent in-RAM + disk-cached index of user directories (Desktop, Documents, Downloads,
-   Pictures, Videos, Music, OneDrive), Start Menu shortcuts, and Windows Recent Items,
-   crawled asynchronously with C-level os.scandir and refreshed in the background.
-3. Accent-insensitive, punctuation-tolerant fuzzy ranking powered by RapidFuzz so natural
-   spoken French/English queries (e.g. "cours d'algebre", "pdf chimie", "opera") resolve
-   reliably without fragile Explorer clicking.
+2. Persistent in-RAM + atomically cached index of Windows Known Folders (resolved via
+   SHGetKnownFolderPath for OneDrive compatibility), Start Menu shortcuts (excluding
+   uninstallers/readmes), and Windows Recent Items.
+3. Accent-insensitive, typo-tolerant RapidFuzz ranking that preserves numeric tokens
+   ("TD 1", "chapitre 2"), validates file existence before opening, and detects ambiguous
+   matches honestly instead of guessing.
 """
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -20,6 +21,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -46,6 +48,8 @@ SKIP_DIRS = {
     ".cache",
 }
 
+NOISE_APP_TOKENS = ("uninstall", "desinstaller", "readme", "lisez-moi", "help", "aide", "manual", "website", "license")
+
 FILE_TYPE_GROUPS: dict[str, set[str]] = {
     "pdf": {".pdf"},
     "doc": {".doc", ".docx", ".odt", ".rtf", ".txt", ".md"},
@@ -59,7 +63,10 @@ FILE_TYPE_GROUPS: dict[str, set[str]] = {
     "photo": {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"},
     "video": {".mp4", ".mkv", ".avi", ".mov", ".webm"},
     "audio": {".mp3", ".wav", ".flac", ".m4a", ".ogg"},
-    "code": {".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".c", ".cpp", ".h", ".cs", ".rs", ".go", ".html", ".css", ".json", ".yaml", ".yml"},
+    "code": {
+        ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".c", ".cpp", ".h",
+        ".cs", ".rs", ".go", ".html", ".css", ".json", ".yaml", ".yml",
+    },
     "archive": {".zip", ".rar", ".7z", ".tar", ".gz"},
     "app": {".lnk", ".exe", ".appref-ms", ".url"},
 }
@@ -96,6 +103,46 @@ SEARCH_SITES: dict[str, str] = {
     "amazon": "https://www.amazon.fr/s?k={q}",
 }
 
+# Windows Known Folder GUIDs (resolves OneDrive-redirected Desktop/Documents/Pictures accurately)
+_KNOWN_FOLDER_GUIDS: dict[str, str] = {
+    "desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    "pictures": "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+    "videos": "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}",
+    "music": "{4BD8D571-6D19-48D3-BE97-422220080E43}",
+}
+
+
+def _get_known_folder(name: str, fallback: Path) -> Path:
+    """Query Win32 SHGetKnownFolderPath for accurate OneDrive-aware user folder paths."""
+    guid_str = _KNOWN_FOLDER_GUIDS.get(name)
+    if not guid_str or os.name != "nt":
+        return fallback
+    try:
+        from uuid import UUID
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        u = UUID(guid_str)
+        g = GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+        path_ptr = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(path_ptr))
+        if hr == 0 and path_ptr.value:
+            val = Path(path_ptr.value)
+            ctypes.windll.ole32.CoTaskMemFree(path_ptr)
+            if val.is_dir():
+                return val
+    except Exception:
+        pass
+    return fallback
+
 
 def normalize_text(text: str) -> str:
     """Lowercase, strip French/Unicode accents, and replace separators with spaces."""
@@ -111,6 +158,12 @@ def _format_mtime(ts: float) -> str:
         return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
     except Exception:
         return ""
+
+
+def _path_is_under(path_lower: str, folder_lower: str) -> bool:
+    """Exact directory boundary check (avoids Desktop\\UV matching Desktop\\UV_backup)."""
+    trimmed = folder_lower.rstrip("\\/")
+    return path_lower == trimmed or path_lower.startswith(trimmed + os.sep)
 
 
 @dataclass(slots=True)
@@ -131,21 +184,22 @@ class FastFileNavigator:
     def __init__(
         self,
         max_depth: int = 6,
-        max_entries: int = 35000,
+        max_entries_per_root: int = 12000,
         refresh_interval: float = 180.0,
     ) -> None:
         self.max_depth = max_depth
-        self.max_entries = max_entries
+        self.max_entries_per_root = max_entries_per_root
         self.refresh_interval = refresh_interval
 
         self._lock = threading.RLock()
+        self._rebuild_lock = threading.Lock()
         self._entries: list[IndexedEntry] = []
         self._apps: list[IndexedEntry] = []
         self._last_indexed: float = 0.0
         self._ready = threading.Event()
         self._es_exe: str | None = self._detect_everything_cli()
         self._cache_path = (
-            Path(os.environ.get("LOCALAPPDATA", Path.home()))
+            Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
             / "jarvis-updive-voice"
             / "index_cache.json"
         )
@@ -158,7 +212,6 @@ class FastFileNavigator:
 
     @staticmethod
     def _detect_everything_cli() -> str | None:
-        """Check if Voidtools Everything CLI (es.exe) is installed and reachable."""
         es = shutil.which("es") or shutil.which("es.exe")
         if es:
             return es
@@ -175,37 +228,42 @@ class FastFileNavigator:
     @staticmethod
     def _known_folder_shortcuts() -> dict[str, Path]:
         home = Path.home()
+        desktop = _get_known_folder("desktop", home / "Desktop")
+        documents = _get_known_folder("documents", home / "Documents")
+        downloads = _get_known_folder("downloads", home / "Downloads")
+        pictures = _get_known_folder("pictures", home / "Pictures")
+        videos = _get_known_folder("videos", home / "Videos")
+        music = _get_known_folder("music", home / "Music")
+
         shortcuts: dict[str, Path] = {
             "home": home,
             "maison": home,
             "utilisateur": home,
-            "desktop": home / "Desktop",
-            "bureau": home / "Desktop",
-            "documents": home / "Documents",
-            "docs": home / "Documents",
-            "downloads": home / "Downloads",
-            "telechargements": home / "Downloads",
-            "pictures": home / "Pictures",
-            "images": home / "Pictures",
-            "photos": home / "Pictures",
-            "videos": home / "Videos",
-            "music": home / "Music",
-            "musique": home / "Music",
-            "recent": Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Recent",
-            "recents": Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Recent",
+            "desktop": desktop,
+            "bureau": desktop,
+            "documents": documents,
+            "docs": documents,
+            "downloads": downloads,
+            "telechargements": downloads,
+            "pictures": pictures,
+            "images": pictures,
+            "photos": pictures,
+            "videos": videos,
+            "music": music,
+            "musique": music,
         }
-        # Support OneDrive redirected folders if they exist
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            recent = Path(appdata) / "Microsoft" / "Windows" / "Recent"
+            if recent.is_dir():
+                shortcuts["recent"] = recent
+                shortcuts["recents"] = recent
+
         onedrive = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer")
         if onedrive and Path(onedrive).is_dir():
-            od = Path(onedrive)
-            shortcuts["onedrive"] = od
-            for key, sub in (("desktop", "Desktop"), ("bureau", "Desktop"), ("documents", "Documents"), ("pictures", "Pictures")):
-                cand = od / sub
-                if cand.is_dir() and not shortcuts[key].is_dir():
-                    shortcuts[key] = cand
+            shortcuts["onedrive"] = Path(onedrive)
 
-        # Auto-register top-level folders on Desktop as instant shortcuts (e.g. "uv" -> Desktop\UV)
-        desktop = shortcuts["desktop"]
+        # Auto-register top-level Desktop folders as instant shortcuts (e.g. "uv" -> Desktop\UV)
         if desktop.is_dir():
             try:
                 for entry in os.scandir(desktop):
@@ -220,12 +278,12 @@ class FastFileNavigator:
     def _user_search_roots(self) -> list[Path]:
         home = Path.home()
         raw_roots = [
-            home / "Desktop",
-            home / "Documents",
-            home / "Downloads",
-            home / "Pictures",
-            home / "Videos",
-            home / "Music",
+            _get_known_folder("desktop", home / "Desktop"),
+            _get_known_folder("documents", home / "Documents"),
+            _get_known_folder("downloads", home / "Downloads"),
+            _get_known_folder("pictures", home / "Pictures"),
+            _get_known_folder("videos", home / "Videos"),
+            _get_known_folder("music", home / "Music"),
         ]
         onedrive = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer")
         if onedrive:
@@ -243,22 +301,26 @@ class FastFileNavigator:
                 roots.append(r)
         return roots
 
-    def _app_search_roots(self) -> list[Path]:
-        candidates = [
-            Path(os.environ.get("ProgramData", r"C:\ProgramData"))
-            / "Microsoft"
-            / "Windows"
-            / "Start Menu"
-            / "Programs",
-            Path(os.environ.get("APPDATA", ""))
-            / "Microsoft"
-            / "Windows"
-            / "Start Menu"
-            / "Programs",
-            Path.home() / "Desktop",
-            Path(r"C:\Users\Public\Desktop"),
+    def _app_search_roots(self) -> list[tuple[Path, int, set[str]]]:
+        """Return (root, max_depth, allowed_extensions) for Start Menu & Desktop app shortcuts."""
+        roots: list[tuple[Path, int, set[str]]] = []
+        program_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        appdata = os.environ.get("APPDATA", "")
+
+        candidates: list[tuple[Path, int, set[str]]] = [
+            (Path(program_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs", 4, {".lnk", ".url", ".appref-ms"}),
+            (_get_known_folder("desktop", Path.home() / "Desktop"), 1, {".lnk", ".url", ".appref-ms", ".exe"}),
+            (Path(r"C:\Users\Public\Desktop"), 1, {".lnk", ".url", ".appref-ms"}),
         ]
-        return [p for p in candidates if p.is_dir()]
+        if appdata:
+            candidates.insert(
+                1,
+                (Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs", 4, {".lnk", ".url", ".appref-ms"}),
+            )
+        for path, depth, exts in candidates:
+            if path.is_dir():
+                roots.append((path, depth, exts))
+        return roots
 
     def _load_cache(self) -> None:
         if not self._cache_path.is_file():
@@ -274,7 +336,7 @@ class FastFileNavigator:
                     ext=e["x"],
                     is_dir=bool(e["d"]),
                     mtime=float(e["m"]),
-                    is_app=bool(e.get("a", False)),
+                    is_app=False,
                 )
                 for e in data.get("entries", [])
             ]
@@ -301,6 +363,7 @@ class FastFileNavigator:
             pass
 
     def _save_cache(self, entries: list[IndexedEntry], apps: list[IndexedEntry]) -> None:
+        """Atomically persist index cache via temp file + os.replace."""
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -329,7 +392,18 @@ class FastFileNavigator:
                     for e in apps
                 ],
             }
-            self._cache_path.write_text(json.dumps(payload), encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix="idx_", suffix=".tmp", dir=str(self._cache_path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                os.replace(tmp_name, str(self._cache_path))
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
         except Exception:
             pass
 
@@ -340,14 +414,18 @@ class FastFileNavigator:
         max_depth: int,
         limit: int,
         only_apps: bool = False,
+        allowed_exts: set[str] | None = None,
     ) -> None:
         stack: list[tuple[Path, int]] = [(root, 0)]
         root_str = str(root)
-        while stack and len(out) < limit:
+        added = 0
+        while stack and added < limit:
             current, depth = stack.pop()
             try:
                 with os.scandir(current) as it:
                     for entry in it:
+                        if added >= limit:
+                            break
                         name = entry.name
                         lower_name = name.lower()
                         try:
@@ -376,25 +454,33 @@ class FastFileNavigator:
                                         is_app=False,
                                     )
                                 )
+                                added += 1
                             if depth < max_depth:
                                 stack.append((Path(entry.path), depth + 1))
                         else:
                             ext = os.path.splitext(lower_name)[1]
-                            if only_apps and ext not in {".lnk", ".url", ".appref-ms", ".exe"}:
+                            if allowed_exts is not None and ext not in allowed_exts:
                                 continue
                             if lower_name in {"desktop.ini", "thumbs.db"} or lower_name.startswith("~$"):
                                 continue
+                            if only_apps:
+                                stem = os.path.splitext(name)[0]
+                                norm_stem = normalize_text(stem)
+                                if not norm_stem or any(bad in norm_stem for bad in NOISE_APP_TOKENS):
+                                    continue
+                            else:
+                                stem = name
+                                norm_stem = normalize_text(name)
                             try:
                                 mtime = entry.stat(follow_symlinks=False).st_mtime
                             except OSError:
                                 mtime = 0.0
-                            stem = os.path.splitext(name)[0] if only_apps else name
                             rel = entry.path[len(root_str) :].lstrip("\\/")
                             out.append(
                                 IndexedEntry(
                                     path=entry.path,
-                                    name=stem if only_apps else name,
-                                    norm_name=normalize_text(stem),
+                                    name=stem,
+                                    norm_name=norm_stem,
                                     norm_rel=normalize_text(rel),
                                     ext=ext,
                                     is_dir=False,
@@ -402,43 +488,57 @@ class FastFileNavigator:
                                     is_app=only_apps,
                                 )
                             )
+                            added += 1
             except OSError:
                 continue
 
     def rebuild_index(self) -> dict[str, Any]:
-        """Synchronously rebuild the in-memory file & app index."""
-        t0 = time.monotonic()
-        entries: list[IndexedEntry] = []
-        apps: list[IndexedEntry] = []
+        """Thread-safe rebuild of the in-memory file & app index (with per-root quotas)."""
+        with self._rebuild_lock:
+            t0 = time.monotonic()
+            entries: list[IndexedEntry] = []
+            apps: list[IndexedEntry] = []
 
-        for root in self._user_search_roots():
-            self._scan_dir_tree(root, entries, self.max_depth, self.max_entries, only_apps=False)
+            for root in self._user_search_roots():
+                self._scan_dir_tree(
+                    root,
+                    entries,
+                    max_depth=self.max_depth,
+                    limit=self.max_entries_per_root,
+                    only_apps=False,
+                )
 
-        for app_root in self._app_search_roots():
-            self._scan_dir_tree(app_root, apps, max_depth=4, limit=2500, only_apps=True)
+            for app_root, depth, exts in self._app_search_roots():
+                self._scan_dir_tree(
+                    app_root,
+                    apps,
+                    max_depth=depth,
+                    limit=2500,
+                    only_apps=True,
+                    allowed_exts=exts,
+                )
 
-        # Deduplicate apps by normalized name (keep first)
-        dedup_apps: list[IndexedEntry] = []
-        seen_apps: set[str] = set()
-        for app in apps:
-            if app.norm_name and app.norm_name not in seen_apps:
-                seen_apps.add(app.norm_name)
-                dedup_apps.append(app)
+            dedup_apps: list[IndexedEntry] = []
+            seen_apps: set[str] = set()
+            for app in apps:
+                if app.norm_name and app.norm_name not in seen_apps:
+                    seen_apps.add(app.norm_name)
+                    dedup_apps.append(app)
 
-        with self._lock:
-            self._entries = entries
-            self._apps = dedup_apps
-            self._last_indexed = time.time()
-        self._ready.set()
-        self._save_cache(entries, dedup_apps)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        return {
-            "ok": True,
-            "files_indexed": len(entries),
-            "apps_indexed": len(dedup_apps),
-            "everything_cli": bool(self._es_exe),
-            "elapsed_ms": elapsed_ms,
-        }
+            with self._lock:
+                self._entries = entries
+                self._apps = dedup_apps
+                self._last_indexed = time.time()
+            self._ready.set()
+            self._save_cache(entries, dedup_apps)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return {
+                "ok": True,
+                "files_indexed": len(entries),
+                "apps_indexed": len(dedup_apps),
+                "everything_cli": bool(self._es_exe),
+                "elapsed_ms": elapsed_ms,
+            }
 
     def _background_refresh_loop(self) -> None:
         while True:
@@ -461,13 +561,13 @@ class FastFileNavigator:
         norm = normalize_text(folder)
         if norm in shortcuts and shortcuts[norm].is_dir():
             return shortcuts[norm]
-        # Fuzzy match against known folder shortcuts + indexed directories
+
         best_shortcut: tuple[float, Path] | None = None
         for key, path in shortcuts.items():
             if not path.is_dir():
                 continue
             score = fuzz.WRatio(norm, key)
-            if score >= 80 and (best_shortcut is None or score > best_shortcut[0]):
+            if score >= 82 and (best_shortcut is None or score > best_shortcut[0]):
                 best_shortcut = (score, path)
         if best_shortcut:
             return best_shortcut[1]
@@ -478,29 +578,38 @@ class FastFileNavigator:
         best_dir: tuple[float, Path] | None = None
         for d in dirs:
             score = fuzz.WRatio(norm, d.norm_name)
-            if score >= 82 and (best_dir is None or score > best_dir[0]):
+            if score >= 84 and (best_dir is None or score > best_dir[0]):
                 best_dir = (score, Path(d.path))
         return best_dir[1] if best_dir else None
 
     def _query_everything(
-        self, query: str, file_type: str | None = None, folder_path: Path | None = None, limit: int = 25
+        self,
+        query: str,
+        file_type: str | None = None,
+        folder_path: Path | None = None,
+        limit: int = 25,
     ) -> list[IndexedEntry]:
         if not self._es_exe:
             return []
-        terms = [query]
-        if folder_path:
-            terms.append(f'path:"{folder_path}"')
+        terms: list[str] = [tok for tok in normalize_text(query).split() if tok]
+        if not terms:
+            return []
         if file_type:
-            ft = file_type.lower().lstrip(".")
-            if ft in {"folder", "dossier", "dir", "directory"}:
+            ft = normalize_text(file_type)
+            if ft in {"folder", "dossier", "dir", "directory", "repertoire"}:
                 terms.append("folder:")
+            elif ft in {"file", "fichier"}:
+                terms.append("file:")
             elif ft in FILE_TYPE_GROUPS:
                 exts = ";".join(e.lstrip(".") for e in FILE_TYPE_GROUPS[ft])
                 terms.append(f"ext:{exts}")
             else:
-                terms.append(f"ext:{ft}")
+                terms.append(f"ext:{ft.lstrip('.')}")
 
-        cmd = [self._es_exe, "-n", str(limit), "-sort-date-modified-descending", *terms]
+        cmd = [self._es_exe, "-n", str(limit), "-sort-date-modified-descending"]
+        if folder_path:
+            cmd.extend(["-path", str(folder_path)])
+        cmd.extend(terms)
         try:
             proc = subprocess.run(
                 cmd,
@@ -510,6 +619,7 @@ class FastFileNavigator:
                 errors="replace",
                 timeout=1.5,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode != 0:
                 return []
@@ -519,6 +629,8 @@ class FastFileNavigator:
                 if not p:
                     continue
                 path_obj = Path(p)
+                if not path_obj.exists():
+                    continue
                 is_dir = path_obj.is_dir()
                 ext = "" if is_dir else path_obj.suffix.lower()
                 try:
@@ -560,11 +672,9 @@ class FastFileNavigator:
         if not name:
             return 0.0
 
-        # Prioritize direct filename / folder-name hits clearly above parent-path-only hits
         if norm_query == name:
             base = 100.0
         elif norm_query in name:
-            # Prefer tighter matches where the query covers more of the filename
             coverage = len(norm_query) / max(len(name), 1)
             base = 90.0 + min(7.0, coverage * 7.0)
         elif tokens and all(tok in name for tok in tokens):
@@ -574,7 +684,6 @@ class FastFileNavigator:
                 fuzz.token_set_ratio(norm_query, name) * 0.88,
                 fuzz.WRatio(norm_query, name) * 0.86,
             )
-            # Prevent tiny 1-3 character names (e.g. 're', 'gb') from scoring high via partial_ratio
             if len(name) < max(3, int(len(norm_query) * 0.55)):
                 name_score = fuzz.ratio(norm_query, name) * 0.85
             rel_score = 0.0
@@ -584,7 +693,6 @@ class FastFileNavigator:
                 rel_score = 72.0
             base = max(name_score, rel_score)
 
-        # Mild recency boost (last 14 days -> up to +3 points)
         age_days = max(0.0, (time.time() - entry.mtime) / 86400.0) if entry.mtime > 0 else 365.0
         recency_bonus = max(0.0, 3.0 - min(age_days, 14.0) * (3.0 / 14.0))
         return round(min(103.0, base + recency_bonus), 1)
@@ -600,10 +708,20 @@ class FastFileNavigator:
         self.ensure_ready(timeout=2.5)
         norm_q = normalize_text(query)
         if not norm_q:
-            return {"ok": False, "error": "Empty search query", "results": []}
+            return {"ok": False, "error": "Requête de recherche vide.", "results": []}
 
-        tokens = [t for t in norm_q.split() if len(t) >= 2]
-        folder_path = self.resolve_folder_path(folder) if folder else None
+        # Keep single-digit numbers ("TD 1", "chapitre 2") alongside words >= 2 chars
+        tokens = [t for t in norm_q.split() if len(t) >= 2 or t.isdigit()]
+
+        folder_path: Path | None = None
+        if folder:
+            folder_path = self.resolve_folder_path(folder)
+            if folder_path is None:
+                return {
+                    "ok": False,
+                    "error": f"Dossier filtre introuvable : '{folder}'.",
+                    "results": [],
+                }
         folder_prefix = str(folder_path).lower() if folder_path else None
 
         candidates: list[IndexedEntry] = []
@@ -616,14 +734,14 @@ class FastFileNavigator:
                 seen_paths.add(key)
                 candidates.append(item)
 
-        # Layer 2: In-memory RAM index with ultra-fast token/C++ RapidFuzz pre-filter
+        # Layer 2: In-memory RAM index with fast pre-filter + C++ RapidFuzz fallback
         with self._lock:
             snapshot = list(self._entries)
 
         filtered: list[IndexedEntry] = []
         fast_hits: list[IndexedEntry] = []
         for item in snapshot:
-            if folder_prefix and not item.path.lower().startswith(folder_prefix):
+            if folder_prefix and not _path_is_under(item.path.lower(), folder_prefix):
                 continue
             if not self._matches_file_type(item, file_type):
                 continue
@@ -638,7 +756,6 @@ class FastFileNavigator:
 
         candidates.extend(fast_hits)
 
-        # Use C++ RapidFuzz batch extraction only if we need typo-tolerant fallback candidates
         if len(candidates) < 25 and filtered:
             min_len = max(3, int(len(norm_q) * 0.55))
             fuzzy_pool = [e for e in filtered if len(e.norm_name) >= min_len]
@@ -664,14 +781,21 @@ class FastFileNavigator:
                 scored.append((score, item))
 
         scored.sort(key=lambda pair: (pair[0], pair[1].mtime), reverse=True)
-        top = scored[: max(1, min(int(limit), 20))]
+        # Filter out stale cached entries that no longer exist on disk
+        existing_top: list[tuple[float, IndexedEntry]] = []
+        max_out = max(1, min(int(limit), 20))
+        for score, entry in scored:
+            if os.path.exists(entry.path):
+                existing_top.append((score, entry))
+                if len(existing_top) >= max_out:
+                    break
 
         return {
             "ok": True,
             "query": query,
             "folder_filter": str(folder_path) if folder_path else None,
             "backend": "everything+index" if self._es_exe else "ram_index",
-            "count": len(top),
+            "count": len(existing_top),
             "results": [
                 {
                     "name": entry.name,
@@ -681,7 +805,7 @@ class FastFileNavigator:
                     "modified": _format_mtime(entry.mtime),
                     "score": score,
                 }
-                for score, entry in top
+                for score, entry in existing_top
             ],
         }
 
@@ -692,21 +816,23 @@ class FastFileNavigator:
         folder: str | None = None,
         reveal_in_explorer: bool = False,
     ) -> dict[str, Any]:
-        """Directly open an exact path, folder shortcut, or best fuzzy search match."""
-        # 1. Exact path check
-        direct = Path(os.path.expandvars(query_or_path)).expanduser()
-        if direct.exists():
-            return self._open_path(direct, reveal_in_explorer=reveal_in_explorer)
+        """Directly open an exact path, folder shortcut, or confident fuzzy search match."""
+        # 1. Absolute / explicit path check (never accidentally match relative files in CWD when folder is set)
+        expanded = Path(os.path.expandvars(query_or_path)).expanduser()
+        if expanded.is_absolute() and expanded.exists():
+            return self._open_path(expanded, reveal_in_explorer=reveal_in_explorer)
 
-        # 2. Known folder shortcut check (e.g. "bureau", "downloads", "uv")
-        if file_type in (None, "", "folder", "dossier"):
+        # 2. Known folder shortcut check (only when no explicit parent folder filter is specified)
+        if not folder and file_type in (None, "", "folder", "dossier"):
             shortcuts = self._known_folder_shortcuts()
             norm = normalize_text(query_or_path)
             if norm in shortcuts and shortcuts[norm].exists():
                 return self._open_path(shortcuts[norm], reveal_in_explorer=reveal_in_explorer)
 
-        # 3. Fuzzy search + smart auto-open
+        # 3. Fuzzy search + strict ambiguity check
         search = self.search_files(query=query_or_path, file_type=file_type, folder=folder, limit=5)
+        if not search.get("ok"):
+            return search
         results = search.get("results", [])
         if not results:
             return {
@@ -717,8 +843,12 @@ class FastFileNavigator:
 
         best = results[0]
         second_score = results[1]["score"] if len(results) > 1 else 0.0
-        # Open immediately if top match is clearly confident or significantly ahead of #2
-        if best["score"] >= 72.0 and (len(results) == 1 or best["score"] - second_score >= 4.0 or best["score"] >= 90.0):
+        clear_winner = (
+            len(results) == 1
+            or (best["score"] - second_score >= 4.0)
+            or (best["score"] >= 100.0 and second_score < 98.0)
+        )
+        if best["score"] >= 72.0 and clear_winner:
             opened = self._open_path(Path(best["path"]), reveal_in_explorer=reveal_in_explorer)
             opened["matched_name"] = best["name"]
             opened["score"] = best["score"]
@@ -726,19 +856,23 @@ class FastFileNavigator:
                 opened["other_candidates"] = [r["name"] for r in results[1:4]]
             return opened
 
-        # Ambiguous: return candidates so Jarvis can ask the user which one to open
         return {
             "ok": False,
             "ambiguous": True,
-            "message": "Plusieurs fichiers correspondent ; demande à l'utilisateur lequel ouvrir puis rappelle open_file_or_folder avec le chemin exact.",
+            "message": (
+                "Plusieurs fichiers proches correspondent ; cite brièvement les 2-3 meilleurs "
+                "et demande à l'utilisateur lequel ouvrir puis rappelle open_file_or_folder avec le chemin exact."
+            ),
             "candidates": results,
         }
 
     @staticmethod
     def _open_path(path: Path, reveal_in_explorer: bool = False) -> dict[str, Any]:
+        if not path.exists():
+            return {"ok": False, "error": f"Chemin introuvable : {path}", "path": str(path)}
         try:
-            if reveal_in_explorer and path.is_file():
-                subprocess.Popen(["explorer.exe", f"/select,{path}"])
+            if reveal_in_explorer:
+                subprocess.Popen(["explorer.exe", "/select,", str(path)])
                 return {"ok": True, "action": "revealed_in_explorer", "path": str(path)}
             os.startfile(str(path))  # type: ignore[attr-defined]
             return {
@@ -751,7 +885,6 @@ class FastFileNavigator:
             return {"ok": False, "error": str(exc), "path": str(path)}
 
     def list_directory(self, path_or_shortcut: str = "desktop", limit: int = 30) -> dict[str, Any]:
-        """List folders and files inside a directory or shortcut name (sorted by folders + recency)."""
         target = self.resolve_folder_path(path_or_shortcut)
         if not target or not target.is_dir():
             return {"ok": False, "error": f"Dossier introuvable : '{path_or_shortcut}'."}
@@ -793,60 +926,102 @@ class FastFileNavigator:
         }
 
     def get_recent_files(self, limit: int = 10, file_type: str | None = None) -> dict[str, Any]:
-        """Return recently modified files across user folders and Windows Recent Items."""
+        """Return recently modified user files combined with Windows Recent Items."""
         self.ensure_ready(timeout=2.5)
         with self._lock:
             files = [e for e in self._entries if not e.is_dir and self._matches_file_type(e, file_type)]
 
+        # Also include Windows Recent folder entries if no incompatible file_type filter excludes them
+        appdata = os.environ.get("APPDATA", "")
+        recent_dir = Path(appdata) / "Microsoft" / "Windows" / "Recent" if appdata else None
+        if recent_dir and recent_dir.is_dir():
+            try:
+                for entry in os.scandir(recent_dir):
+                    if not entry.name.lower().endswith(".lnk"):
+                        continue
+                    target_name = entry.name[:-4]
+                    ext = os.path.splitext(target_name.lower())[1]
+                    if not ext:
+                        continue
+                    fake = IndexedEntry(
+                        path=entry.path,
+                        name=target_name,
+                        norm_name=normalize_text(target_name),
+                        norm_rel=normalize_text(target_name),
+                        ext=ext,
+                        is_dir=False,
+                        mtime=entry.stat(follow_symlinks=False).st_mtime,
+                    )
+                    if self._matches_file_type(fake, file_type):
+                        files.append(fake)
+            except OSError:
+                pass
+
         files.sort(key=lambda e: e.mtime, reverse=True)
-        top = files[: max(1, min(int(limit), 25))]
-        return {
-            "ok": True,
-            "count": len(top),
-            "results": [
+        seen: set[str] = set()
+        top: list[dict[str, Any]] = []
+        max_out = max(1, min(int(limit), 25))
+        for e in files:
+            key = e.name.lower()
+            if key in seen or not os.path.exists(e.path):
+                continue
+            seen.add(key)
+            top.append(
                 {
                     "name": e.name,
                     "path": e.path,
                     "ext": e.ext,
                     "modified": _format_mtime(e.mtime),
                 }
-                for e in top
-            ],
-        }
+            )
+            if len(top) >= max_out:
+                break
+        return {"ok": True, "count": len(top), "results": top}
 
     def find_and_launch_app(self, app_name: str) -> dict[str, Any]:
-        """Fuzzy-find an installed Windows application (Start Menu, aliases, PATH) and launch it."""
+        """Fuzzy-find an installed Windows app (aliases, Start Menu shortcuts, PATH) and launch it."""
         norm = normalize_text(app_name)
         if not norm:
-            return {"ok": False, "error": "Empty application name."}
+            return {"ok": False, "error": "Nom d'application vide."}
 
-        # 1. Instant built-in Windows aliases
+        # 1. Instant built-in Windows aliases (verified via PATH/URI — never fake success!)
         if norm in BUILTIN_APP_ALIASES:
             cmd = BUILTIN_APP_ALIASES[norm]
-            try:
-                os.startfile(cmd)  # type: ignore[attr-defined]
-                return {"ok": True, "launched": cmd, "matched": norm}
-            except Exception:
-                subprocess.Popen(cmd, shell=True)
-                return {"ok": True, "launched": cmd, "matched": norm}
+            if cmd.endswith(":"):
+                try:
+                    os.startfile(cmd)  # type: ignore[attr-defined]
+                    return {"ok": True, "launched": cmd, "matched": norm}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "matched": norm}
+            resolved_exe = shutil.which(cmd)
+            if resolved_exe:
+                try:
+                    subprocess.Popen([resolved_exe])
+                    return {"ok": True, "launched": resolved_exe, "matched": norm}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
 
-        # 2. Fuzzy search Start Menu & Desktop shortcuts
+        # 2. Fuzzy search Start Menu & Desktop shortcuts (favor exact / tighter matches)
         self.ensure_ready(timeout=2.5)
         with self._lock:
             apps = list(self._apps)
 
         best: tuple[float, IndexedEntry] | None = None
         for app in apps:
-            score = max(
-                fuzz.WRatio(norm, app.norm_name),
-                fuzz.token_set_ratio(norm, app.norm_name) * 0.96,
-            )
-            if norm in app.norm_name:
-                score = max(score, 94.0)
+            if norm == app.norm_name:
+                score = 100.0
+            elif norm in app.norm_name:
+                coverage = len(norm) / max(len(app.norm_name), 1)
+                score = 91.0 + min(7.0, coverage * 7.0)
+            else:
+                score = max(
+                    fuzz.WRatio(norm, app.norm_name) * 0.90,
+                    fuzz.token_set_ratio(norm, app.norm_name) * 0.88,
+                )
             if best is None or score > best[0]:
                 best = (score, app)
 
-        if best and best[0] >= 65.0:
+        if best and best[0] >= 68.0 and os.path.exists(best[1].path):
             chosen = best[1]
             try:
                 os.startfile(chosen.path)  # type: ignore[attr-defined]
@@ -859,12 +1034,16 @@ class FastFileNavigator:
             except Exception as exc:
                 return {"ok": False, "error": str(exc), "path": chosen.path}
 
-        # 3. Direct executable / PATH fallback
+        # 3. Direct executable on PATH (strictly verified — no shell=True false positives!)
         exe = shutil.which(app_name) or shutil.which(f"{app_name}.exe")
         if exe:
-            subprocess.Popen([exe])
-            return {"ok": True, "launched": exe}
+            try:
+                subprocess.Popen([exe])
+                return {"ok": True, "launched": exe}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
 
+        # 4. Registered App Path / URI via os.startfile
         try:
             os.startfile(app_name)  # type: ignore[attr-defined]
             return {"ok": True, "launched": app_name}
@@ -876,7 +1055,6 @@ class FastFileNavigator:
 
     @staticmethod
     def web_search(query: str, site: str | None = None) -> dict[str, Any]:
-        """Open a fast web search directly in the default browser."""
         encoded = urllib.parse.quote_plus(query.strip())
         site_key = normalize_text(site or "google")
         template = SEARCH_SITES.get(site_key, SEARCH_SITES["google"])
