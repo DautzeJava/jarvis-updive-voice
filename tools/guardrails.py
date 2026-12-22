@@ -69,6 +69,20 @@ DOMAIN_CLAIM_PATTERNS: dict[str, re.Pattern[str]] = {
         r")\b",
         flags=re.IGNORECASE,
     ),
+    "ui_control": re.compile(
+        r"\b("
+        r"j'ai (?:cliqué sur|appuyé sur|coché|décoché|activé|désactivé|sélectionné|rempli|saisi)|"
+        r"je viens de (?:cliquer sur|cocher|remplir|saisir)"
+        r")\b",
+        flags=re.IGNORECASE,
+    ),
+    "productivity": re.compile(
+        r"\b("
+        r"j'ai (?:mis|lancé|annulé|copié|collé|verrouillé) (?:un minuteur|le minuteur|le texte|l'écran|une capture)|"
+        r"le minuteur est (?:lancé|réglé|annulé)"
+        r")\b",
+        flags=re.IGNORECASE,
+    ),
     "generic_action": re.compile(
         r"\b("
         r"j'ai (?:ouvert|lancé|fermé|cliqué|tapé|écrit|affiché|minimisé|maximisé|effectué|fait)|"
@@ -87,7 +101,9 @@ DOMAIN_TOOL_HINTS: dict[str, str] = {
     "document": "document_action ou open_file_or_folder(page=N)",
     "scroll": "scroll_active_window",
     "browser": "browser_action",
-    "generic_action": "l'outil PC correspondant (open_file_or_folder, launch_app, window_action, etc.)",
+    "ui_control": "click_ui_element ou type_into_field",
+    "productivity": "clipboard_action, timer_alarm ou quick_pc_action",
+    "generic_action": "l'outil PC correspondant (open_file_or_folder, launch_app, click_ui_element, window_action, etc.)",
 }
 
 # Keyboard keys that MUST NEVER be faked via keyboard_action because dedicated native APIs exist
@@ -202,6 +218,8 @@ class TurnActionGuard:
         # Note: open_file_or_folder(page=N) lives in domain "files" but can satisfy "document" when page_opened is set
         for dom in specific_domains:
             if dom == "document" and ("document" in executed_domains or any(o.tool == "open_file_or_folder" for o in mutating_outcomes)):
+                continue
+            if dom == "ui_control" and ("ui_control" in executed_domains or "gui" in executed_domains):
                 continue
             if dom not in executed_domains:
                 self.correction_sent = True

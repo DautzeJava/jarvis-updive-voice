@@ -35,6 +35,8 @@ if ($OutParent -and -not (Test-Path $OutParent)) {
     /out:"$OutExe" `
     /r:System.Windows.Forms.dll `
     /r:System.Drawing.dll `
+    /r:System.Runtime.Serialization.dll `
+    /r:System.Xml.dll `
     "$SourceFile"
 
 if ($LASTEXITCODE -ne 0) {

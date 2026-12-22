@@ -1,19 +1,17 @@
 """Always-listening ultra-low-latency Windows Voice Assistant (Jarvis + UpDive + Gemini 4 Live).
 
-Native-API-First & Zero-Hallucination Architecture:
-1. Single-source-of-truth ToolRegistry (tools/registry.py) exposing 20+ BLOCKING native Windows APIs:
-   - Core Audio (pycaw: exact 0-100% master & per-app volume with read-back verification)
-   - Screen Brightness (WMI/DDC-CI 0-100% with read-back verification)
-   - Media Playback (Win32 SendInput VK_MEDIA_*) & System Telemetry
-   - PDF & Document Control (PyMuPDF TOC/full-text search <20ms, direct #page=N launch, COM IUIAutomation page jump, AZERTY-safe zoom/Ctrl+F)
-   - Calibrated Smooth Scrolling (Win32 WHEEL_DELTA=120 pulses at window client center + delta verification)
-   - Browser Tabs & DWM Window Tiling (snap_left/right, close verification)
-   - Instant RapidFuzz + Everything CLI file & app navigator
-2. TurnActionGuard (tools/guardrails.py): tracks every tool call's domain, mutating status, ok/verified/
-   ambiguous receipt — intercepts domain mismatches, zero-tool claims, and failed-receipt contradictions!
-3. Immediate fresh screen frame pushed after visual/PC actions before send_tool_response.
-4. Infinite session stability via ContextWindowCompression (SlidingWindow) + SessionResumption.
-5. Laptop speaker Echo Gating + thread-safe zero-padded audio buffers.
+Hardened Voice & Wake-Word Pipeline:
+1. Silero VAD gated openWakeWord ('vad_threshold=0.35' default) + custom multi-frame confirmation
+   ('wake_patience=2' consecutive 80ms frames — avoids openwakeword 0.6.0's broken built-in patience!).
+2. Complete model + Silero VAD state reset + 16-frame silence pre-warm on standby entry.
+3. Bulletproof post-standby anti-reactivation cooldown ('post_standby_cooldown=3.0s'):
+   - Mutes mic BEFORE switching out of Live mode (zero leaked tail audio)
+   - Clears Gemini session resumption handle on intentional standby (no stale goodbye loop)
+   - Never lets _speaker_callback shorten an active standby cooldown
+   - Standby speech safety net if Gemini says goodbye without emitting enter_standby
+4. Zero-lag wake-up: immediate chime (<20ms), async background overlay, preserves post-wake audio
+   while connecting to Gemini 4 Live so "Hey Jarvis, monte le son" works in one breath!
+5. Shared JSON config (%LOCALAPPDATA%\\Jarvis\\config.json) synced live with Jarvis.exe Settings UI.
 """
 
 from __future__ import annotations
@@ -24,6 +22,7 @@ from collections import deque
 import os
 from pathlib import Path
 import queue
+import re
 import sys
 import threading
 import time
@@ -34,6 +33,7 @@ import sounddevice as sd
 from google import genai
 from google.genai import types
 
+from config_manager import load_config
 from tools.guardrails import TurnActionGuard
 from updive_bridge import UpDiveDesktopBridge
 
@@ -46,7 +46,6 @@ INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
 CHANNELS = 1
 CHUNK_SAMPLES = 1280  # 80 ms chunks
-PRE_ROLL_CHUNKS = 12  # ~960 ms continuous rolling audio buffer
 
 DEFAULT_WAKE_WORD = "hey_jarvis"
 DEFAULT_LIVE_MODEL = "gemini-4-live"
@@ -54,22 +53,28 @@ DEFAULT_VOICE = "Kore"
 DEFAULT_HOTKEY = "ctrl+alt+v"
 DEFAULT_STOP_HOTKEY = "esc"
 
+# Safety net: if Jarvis explicitly says it is going back to sleep without emitting enter_standby
+STANDBY_SPEECH_REGEX = re.compile(
+    r"\b(je me (?:re)?mets en veille|je repasse en veille|passage en veille|je passe en veille)\b",
+    flags=re.IGNORECASE,
+)
 
-def play_chime_async(kind: str) -> None:
+
+def play_chime_async(kind: str, enabled: bool = True) -> None:
     """Play a brief non-blocking Windows chime."""
-    if winsound is None:
+    if not enabled or winsound is None:
         return
 
     def _beep() -> None:
         try:
             if kind == "wake":
-                winsound.Beep(740, 60)
-                winsound.Beep(980, 75)
+                winsound.Beep(740, 55)
+                winsound.Beep(980, 70)
             elif kind == "sleep":
-                winsound.Beep(740, 60)
-                winsound.Beep(480, 85)
+                winsound.Beep(740, 55)
+                winsound.Beep(480, 80)
             elif kind == "stop":
-                winsound.Beep(360, 130)
+                winsound.Beep(360, 120)
         except Exception:
             pass
 
@@ -83,12 +88,16 @@ def build_desktop_tool_declarations(include_standby: bool = True) -> list[types.
 
 
 class JarvisLiveAssistant:
-    """Always-recording mic + openWakeWord + Gemini 4 Live + Native Windows API & UpDive Control."""
+    """Always-recording mic + VAD-hardened openWakeWord + Gemini 4 Live + Native Windows APIs."""
 
     def __init__(
         self,
         wake_word: str = DEFAULT_WAKE_WORD,
-        threshold: float = 0.45,
+        threshold: float = 0.55,
+        vad_threshold: float = 0.35,
+        wake_patience: int = 2,
+        post_standby_cooldown: float = 3.0,
+        min_speech_rms: float = 80.0,
         model_name: str = DEFAULT_LIVE_MODEL,
         voice: str = DEFAULT_VOICE,
         hotkey: str | None = DEFAULT_HOTKEY,
@@ -99,9 +108,17 @@ class JarvisLiveAssistant:
         screen_fps: float = 0.5,
         enable_overlay: bool = True,
         enable_echo_gate: bool = True,
+        enable_chimes: bool = True,
+        enable_pc_control: bool = True,
+        confirm_destructive: bool = True,
+        debug_wake: bool = False,
     ) -> None:
         self.wake_word = wake_word
-        self.threshold = threshold
+        self.threshold = max(0.15, min(0.95, float(threshold)))
+        self.vad_threshold = max(0.0, min(0.95, float(vad_threshold)))
+        self.wake_patience = max(1, min(6, int(wake_patience)))
+        self.post_standby_cooldown = max(0.5, min(15.0, float(post_standby_cooldown)))
+        self.min_speech_rms = max(0.0, float(min_speech_rms))
         self.model_name = model_name
         self.voice = voice
         self.hotkey = hotkey
@@ -109,8 +126,12 @@ class JarvisLiveAssistant:
         self.speaker_index = speaker_index
         self.always_live = always_live
         self.enable_screen = enable_screen
-        self.screen_fps = max(0.2, min(2.0, screen_fps))
+        self.screen_fps = max(0.2, min(2.0, float(screen_fps)))
         self.enable_echo_gate = enable_echo_gate
+        self.enable_chimes = enable_chimes
+        self.enable_pc_control = enable_pc_control
+        self.confirm_destructive = confirm_destructive
+        self.debug_wake = debug_wake
 
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
@@ -120,15 +141,14 @@ class JarvisLiveAssistant:
         self.client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
         self.desktop = UpDiveDesktopBridge(enable_overlay=enable_overlay)
 
-        # Thread-safe audio & mode state
+        # Thread-safe audio & mode state (tight standby queue = ~0.96s max so zero stale lag)
         self._mode_lock = threading.Lock()
         self._in_live_mode = False
-        self._pre_roll: deque[bytes] = deque(maxlen=PRE_ROLL_CHUNKS)
-        self._standby_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=100)
+        self._standby_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=12)
         self._live_audio_queue: asyncio.Queue[bytes] | None = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
 
-        # Thread-safe speaker output buffer + echo gating
+        # Thread-safe speaker output buffer + monotonic echo/standby mute timer
         self._audio_lock = threading.Lock()
         self._play_queue: deque[bytes] = deque()
         self._out_buf = bytearray()
@@ -147,23 +167,60 @@ class JarvisLiveAssistant:
             self._load_wake_word_model()
         self._register_hotkeys()
 
+    def _extend_mic_mute(self, seconds: float) -> None:
+        """Extend mic mute deadline monotonically (never shortens an existing longer cooldown)."""
+        target = time.monotonic() + max(0.0, seconds)
+        if target > self._mute_mic_until:
+            self._mute_mic_until = target
+
     def _load_wake_word_model(self) -> None:
         import openwakeword
         from openwakeword.model import Model
 
-        print(f"[WakeWord] Chargement du modèle '{self.wake_word}' (ONNX)...")
+        print(
+            f"[WakeWord] Chargement '{self.wake_word}' (ONNX, seuil={self.threshold:.2f}, "
+            f"Silero VAD={self.vad_threshold:.2f}, patience={self.wake_patience})...",
+            flush=True,
+        )
         try:
             openwakeword.utils.download_models(model_names=[self.wake_word])
         except TypeError:
             openwakeword.utils.download_models()
 
-        if Path(self.wake_word).exists():
-            self.oww_model = Model(wakeword_models=[self.wake_word], inference_framework="onnx")
-            self.model_key = Path(self.wake_word).stem
-        else:
-            self.oww_model = Model(wakeword_models=[self.wake_word], inference_framework="onnx")
-            self.model_key = self.wake_word
-        print(f"[WakeWord] Prêt — dis '{self.model_key}' (seuil={self.threshold}).")
+        kwargs: dict[str, Any] = {
+            "wakeword_models": [self.wake_word],
+            "inference_framework": "onnx",
+            "enable_speex_noise_suppression": False,
+        }
+        if self.vad_threshold > 0.0:
+            kwargs["vad_threshold"] = self.vad_threshold
+
+        self.oww_model = Model(**kwargs)
+        self.model_key = Path(self.wake_word).stem if Path(self.wake_word).exists() else self.wake_word
+        self._reset_wake_model()
+        print(f"[WakeWord] Prêt — dis '{self.model_key}' (cooldown après veille: {self.post_standby_cooldown:.1f}s).", flush=True)
+
+    def _reset_wake_model(self) -> None:
+        """Reset openWakeWord + Silero VAD LSTM states + pre-warm 16 silence frames cleanly."""
+        if self.oww_model is None:
+            return
+        self.oww_model.reset()
+        # Critical openwakeword 0.6.0 fix: Model.reset() does NOT reset internal Silero VAD state!
+        vad = getattr(self.oww_model, "vad", None)
+        if vad is not None:
+            try:
+                vad.reset_states()
+            except Exception:
+                pass
+            buf = getattr(vad, "prediction_buffer", None)
+            if buf is not None:
+                buf.clear()
+
+        # Pre-warm 16 frames (1.28s) of digital silence (~70ms CPU) to flush random-noise init
+        # and satisfy openWakeWord's 5-frame prediction & [-7:-4] VAD lookback windows immediately.
+        zero_chunk = np.zeros(CHUNK_SAMPLES, dtype=np.int16)
+        for _ in range(16):
+            self.oww_model.predict(zero_chunk)
 
     def _register_hotkeys(self) -> None:
         try:
@@ -171,11 +228,11 @@ class JarvisLiveAssistant:
 
             if self.hotkey:
                 keyboard.add_hotkey(self.hotkey, self._trigger_wake)
-                print(f"[Hotkey] '{self.hotkey}' -> Activer Jarvis immédiatement.")
+                print(f"[Hotkey] '{self.hotkey}' -> Activer Jarvis immédiatement.", flush=True)
             keyboard.add_hotkey(DEFAULT_STOP_HOTKEY, self._trigger_emergency_stop)
-            print(f"[Safety] '{DEFAULT_STOP_HOTKEY}' (en mode actif) ou souris en (0,0) -> STOP instantané.")
+            print(f"[Safety] '{DEFAULT_STOP_HOTKEY}' (en mode actif) ou souris en (0,0) -> STOP instantané.", flush=True)
         except Exception as exc:
-            print(f"[Hotkey] Raccourcis globaux indisponibles ({exc}).")
+            print(f"[Hotkey] Raccourcis globaux indisponibles ({exc}).", flush=True)
 
     def _trigger_wake(self) -> None:
         self._wake_event.set()
@@ -187,7 +244,7 @@ class JarvisLiveAssistant:
             return
         self.desktop.request_stop()
         self._flush_speaker()
-        play_chime_async("stop")
+        play_chime_async("stop", enabled=self.enable_chimes)
         print("\n[STOP] Action interrompue par l'utilisateur (Esc).", flush=True)
 
     def _flush_speaker(self) -> None:
@@ -239,9 +296,6 @@ class JarvisLiveAssistant:
         else:
             if now < self._mute_mic_until:
                 return
-            pcm_bytes = mono.tobytes()
-            with self._mode_lock:
-                self._pre_roll.append(pcm_bytes)
             try:
                 self._standby_queue.put_nowait(mono)
             except queue.Full:
@@ -269,12 +323,12 @@ class JarvisLiveAssistant:
                 chunk = bytes(self._out_buf) + bytes(needed - len(self._out_buf))
                 self._out_buf.clear()
                 self._is_speaking = True
-                self._mute_mic_until = time.monotonic() + 0.35
+                self._extend_mic_mute(0.35)
             else:
                 if self._is_speaking:
                     self._is_speaking = False
                     self._speaker_rms = 0.0
-                    self._mute_mic_until = time.monotonic() + 0.35
+                    self._extend_mic_mute(0.35)
 
         if chunk is not None:
             samples = np.frombuffer(chunk, dtype=np.int16)
@@ -293,34 +347,46 @@ class JarvisLiveAssistant:
         )
         engine_label = "UpDive Desktop Engine" if self.desktop.using_updive else "Windows Desktop Engine"
         standby_rule = (
-            "- Tu es en mode Always-Live permanent : n'essaie pas de te mettre en veille."
+            "- Tu es en mode Always-Live permanent : ne te mets pas en veille."
             if self.always_live
-            else "- Si l'utilisateur dit 'au revoir Jarvis', 'mets-toi en veille', 'pause' ou 'dors', dis un bref au revoir et appelle enter_standby."
+            else "- Si l'utilisateur dit 'au revoir', 'bye', 'mets-toi en veille', 'dors' ou 'pause', dis un bref au revoir SANS prononcer ton nom et appelle TOUJOURS enter_standby."
         )
+        confirm_rule = (
+            "- Demande TOUJOURS confirmation orale avant toute action irréversible (supprimer, envoyer un mail/message, acheter, sécurité)."
+            if self.confirm_destructive
+            else "- Agis rapidement et prudemment sur demande."
+        )
+        if not self.enable_pc_control:
+            return (
+                "Tu es Jarvis, un assistant vocal français concis et naturel (1 à 2 phrases courtes à l'oral). "
+                "Le contrôle PC est désactivé dans les paramètres : ne prétends jamais exécuter d'action sur le PC.\n"
+                f"{standby_rule}"
+            )
         return (
             f"Tu es Jarvis, un assistant vocal ultra-rapide et 100% honnête sur Windows connecté à {engine_label}.\n"
-            f"Écran principal : {primary['width']}x{primary['height']} (vidéo redimensionnée à 1024px : utilise TOUJOURS inspect_ui_tree avant tout clic).\n\n"
+            f"Écran principal : {primary['width']}x{primary['height']} (vidéo redimensionnée à 1024px).\n\n"
             "RÈGLE ABSOLUE ANTI-HALLUCINATION :\n"
-            "- Ne dis JAMAIS que tu as fait une action (son, luminosité, média, ouvrir un fichier/app, scroller, changer de page, fermer un onglet) "
-            "sans avoir RÉELLEMENT appelé l'outil natif correspondant et reçu ok=true.\n"
-            "- Annonce TOUJOURS les chiffres exacts renvoyés par l'API (ex. volume_after, brightness_after, page_opened, page_after). "
-            "Si ok=false, ambiguous=true, verified=false ou at_boundary est signalé, dis-le HONNÊTEMENT.\n\n"
-            "TABLE DE ROUTAGE DIRECTE (APIs NATIVES D'ABORD — JAMAIS DE CLICS AVEUGLES) :\n"
-            "- Son / Volume / Muet (PC ou app précise) -> audio_control (action='set'/'change'/'mute'/'unmute'/'get', app_name=...)\n"
-            "- Luminosité écran -> brightness_control (action='set'/'change'/'get')\n"
-            "- Musique / Vidéo (play/pause/suivant/précédent) -> media_control\n"
-            "- Batterie / Heure / Presse-papiers / État -> system_status\n"
+            "- Ne dis JAMAIS que tu as fait une action sans avoir RÉELLEMENT appelé l'outil natif correspondant et reçu ok=true.\n"
+            "- Annonce TOUJOURS les valeurs exactes retournées (volume_after, brightness_after, page_opened, matched_name). "
+            "Si ok=false, ambiguous=true ou verified=false, dis-le HONNÊTEMENT.\n\n"
+            "ROUTAGE DIRECT (APIs NATIVES D'ABORD — FLUIDITÉ MAXIMALE) :\n"
+            "- Cliquer un bouton, onglet, case, menu ou lien par NOM -> click_ui_element(name=..., control_type=..., window_title=...)\n"
+            "- Remplir un champ texte / barre de recherche par NOM -> type_into_field(field_name=..., text=..., submit=True/False)\n"
+            "- Voir tous les boutons/champs cliquables d'une fenêtre -> list_ui_controls(window_title=..., filter_text=...)\n"
+            "- Son / Volume / Muet (PC ou app précise) -> audio_control(action='set'/'change'/'mute'/'unmute'/'get', app_name=...)\n"
+            "- Luminosité écran -> brightness_control | Musique/Vidéo -> media_control | Batterie/Heure -> system_status\n"
             "- Ouvrir un fichier, dossier ou PDF à une page précise -> open_file_or_folder(query_or_path=..., page=N ou search_in_pdf='sujet') EN UN SEUL APPEL !\n"
             "- Chercher des fichiers / contenu dossier / récents -> search_files / list_directory / get_recent_files\n"
             "- Lancer une application -> launch_app(app_name_or_path=...)\n"
-            "- Naviguer dans un PDF/document déjà ouvert (aller page N, chercher dans le PDF, page suivante/précédente, zoom, Ctrl+F) -> document_action\n"
-            "- Scroller n'importe quelle fenêtre (PDF, site web, éditeur) -> scroll_active_window(direction='down'/'up'/'page_down'/'page_up'/'top'/'bottom', amount='small'/'medium'/'large')\n"
-            "- Navigateur (recherche Google/YouTube/Wikipedia, URL, onglets, retour/avancer/actualiser) -> browser_action\n"
+            "- PDF/document déjà ouvert (aller page N, chercher dans PDF, page suivante/précédente, zoom, Ctrl+F) -> document_action\n"
+            "- Scroller une fenêtre (PDF, site web, code) -> scroll_active_window\n"
+            "- Navigateur (Google/YouTube/Wikipedia/URL/onglets) -> browser_action\n"
             "- Fenêtres (focus, minimiser, maximiser, fermer, snap_left, snap_right) -> list_windows / window_action\n"
-            "- Dernier recours uniquement -> inspect_ui_tree puis mouse_action / keyboard_action\n\n"
+            "- Presse-papiers -> clipboard_action | Minuteur -> timer_alarm | Verrouiller/Bureau/Capture -> quick_pc_action\n"
+            "- Dernier recours uniquement -> mouse_action / keyboard_action\n\n"
             "CONDUITE :\n"
             "- Réponds en français naturel, direct et concis (1 à 2 phrases courtes à l'oral).\n"
-            "- Demande TOUJOURS confirmation orale avant toute action irréversible (supprimer, envoyer un mail/message, acheter, sécurité).\n"
+            f"{confirm_rule}\n"
             f"{standby_rule}"
         )
 
@@ -335,58 +401,85 @@ class JarvisLiveAssistant:
                 video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
             )
         except Exception as exc:
-            print(f"[Screen] Capture post-action échouée: {exc}")
+            print(f"[Screen] Capture post-action échouée: {exc}", flush=True)
 
     async def _run_live_session(self) -> None:
         self._standby_requested.clear()
         self.desktop.clear_stop()
-        await asyncio.to_thread(self.desktop.start_overlay)
-        await asyncio.to_thread(self.desktop.set_overlay_status, "Jarvis • Live Actif", True)
-        self._mute_mic_until = time.monotonic() + 0.30
-        play_chime_async("wake")
 
-        system_prompt = await asyncio.to_thread(self._build_system_instruction)
-        decls = self.desktop.registry.build_declarations(include_standby=not self.always_live)
+        # Instant acoustic feedback (<20ms) + non-blocking background overlay launch!
+        self._extend_mic_mute(0.20)
+        play_chime_async("wake", enabled=self.enable_chimes)
+        threading.Thread(
+            target=lambda: (
+                self.desktop.start_overlay(),
+                self.desktop.set_overlay_status("Jarvis • Live Actif", True),
+            ),
+            daemon=True,
+        ).start()
 
         loop = asyncio.get_running_loop()
         live_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=120)
 
+        # Flip to live mode IMMEDIATELY so words spoken right after "Hey Jarvis" are buffered during connect!
         with self._mode_lock:
-            self._pre_roll.clear()
             self._async_loop = loop
             self._live_audio_queue = live_queue
             self._in_live_mode = True
 
+        system_prompt = await asyncio.to_thread(self._build_system_instruction)
+        if self.enable_pc_control:
+            decls = self.desktop.registry.build_declarations(include_standby=not self.always_live)
+        else:
+            decls = (
+                [
+                    types.FunctionDeclaration(
+                        name="enter_standby",
+                        behavior=types.Behavior.BLOCKING,
+                        description="Return Jarvis to wake-word standby mode when the user says goodbye or pause.",
+                        parameters={"type": "OBJECT", "properties": {}},
+                    )
+                ]
+                if not self.always_live
+                else []
+            )
+
         try:
+            first_attempt = True
             while not self._shutdown_event.is_set() and not self._standby_requested.is_set():
-                config = types.LiveConnectConfig(
-                    response_modalities=[types.Modality.AUDIO],
-                    speech_config=types.SpeechConfig(
+                config_kwargs: dict[str, Any] = {
+                    "response_modalities": [types.Modality.AUDIO],
+                    "speech_config": types.SpeechConfig(
                         voice_config=types.VoiceConfig(
                             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice)
                         )
                     ),
-                    input_audio_transcription=types.AudioTranscriptionConfig(),
-                    output_audio_transcription=types.AudioTranscriptionConfig(),
-                    context_window_compression=types.ContextWindowCompressionConfig(
+                    "input_audio_transcription": types.AudioTranscriptionConfig(),
+                    "output_audio_transcription": types.AudioTranscriptionConfig(),
+                    "context_window_compression": types.ContextWindowCompressionConfig(
                         sliding_window=types.SlidingWindow()
                     ),
-                    session_resumption=types.SessionResumptionConfig(
+                    "session_resumption": types.SessionResumptionConfig(
                         handle=self._resumption_handle
                     ),
-                    tools=[types.Tool(function_declarations=decls)],
-                    system_instruction=types.Content(parts=[types.Part(text=system_prompt)]),
-                )
+                    "system_instruction": types.Content(parts=[types.Part(text=system_prompt)]),
+                }
+                if decls:
+                    config_kwargs["tools"] = [types.Tool(function_declarations=decls)]
+                config = types.LiveConnectConfig(**config_kwargs)
 
-                while not live_queue.empty():
-                    try:
-                        live_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
+                # On reconnects (not initial wake!), drain stale audio queued while offline
+                if not first_attempt:
+                    while not live_queue.empty():
+                        try:
+                            live_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                first_attempt = False
 
                 try:
                     print(
-                        f"\n=== JARVIS LIVE ACTIF ({self.model_name}, voix {self.voice}, {len(decls)} APIs natives BLOCKING) ===",
+                        f"\n=== JARVIS LIVE ACTIF ({self.model_name}, voix {self.voice}, {len(decls)} APIs BLOCKING) ===",
                         flush=True,
                     )
                     print("[Live] Micro toujours ouvert — parle librement !", flush=True)
@@ -422,15 +515,22 @@ class JarvisLiveAssistant:
                     print(f"[Live] Session interrompue ({exc}) — reconnexion dans 1s...", flush=True)
                     await asyncio.sleep(1.0)
         finally:
+            # CRITICAL anti-self-reactivation ordering:
+            # 1. Extend mic mute BEFORE leaving Live mode so zero tail audio leaks into _standby_queue!
+            self._extend_mic_mute(self.post_standby_cooldown)
             with self._mode_lock:
                 self._in_live_mode = False
                 self._live_audio_queue = None
                 self._async_loop = None
             self._flush_speaker()
-            self._mute_mic_until = time.monotonic() + 0.40
+            # 2. Clear session resumption handle on intentional standby so next wake starts fresh!
+            if self._standby_requested.is_set():
+                self._resumption_handle = None
+            play_chime_async("sleep", enabled=self.enable_chimes)
             await asyncio.to_thread(self.desktop.set_overlay_status, "Jarvis • Veille", False)
-            play_chime_async("sleep")
-            print("=== RETOUR EN VEILLE ===\n", flush=True)
+            # 3. Guarantee full cooldown window AFTER chime + overlay IPC complete!
+            self._extend_mic_mute(max(1.2, self.post_standby_cooldown * 0.7))
+            print(f"=== RETOUR EN VEILLE (cooldown {self.post_standby_cooldown:.1f}s) ===\n", flush=True)
 
     async def _task_send_audio(
         self, session: Any, live_queue: asyncio.Queue[bytes]
@@ -461,7 +561,7 @@ class JarvisLiveAssistant:
             except Exception as exc:
                 consecutive_errors += 1
                 if consecutive_errors >= 3:
-                    print(f"[Screen] Envoi vidéo échoué ({exc}), rotation de session...")
+                    print(f"[Screen] Envoi vidéo échoué ({exc}), rotation de session...", flush=True)
                     session_done.set()
                     return
             await asyncio.sleep(interval)
@@ -526,7 +626,7 @@ class JarvisLiveAssistant:
                             guard.record_outcome(name, "unknown", False, result)
 
                     summary = f"ok={result.get('ok')}, verified={result.get('verified')}"
-                    for key in ("volume_after", "brightness_after", "page_opened", "page_after", "window_delta_pct", "error"):
+                    for key in ("volume_after", "brightness_after", "page_opened", "page_after", "matched_name", "method", "window_delta_pct", "error"):
                         if result.get(key) is not None:
                             summary += f", {key}={result.get(key)}"
                     print(f"[PC API Result] {name} -> {summary}", flush=True)
@@ -605,24 +705,32 @@ class JarvisLiveAssistant:
                         full_spoken = "".join(turn_output_text).strip()
                         turn_output_text.clear()
 
-                        correction = guard.evaluate_turn(full_spoken)
-                        if correction:
-                            print(f"[GUARD] {correction}", flush=True)
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[types.Part(text=correction)],
-                                ),
-                                turn_complete=True,
-                            )
-                        else:
-                            guard.reset()
-                            turn_user_text.clear()
+                        # Safety net: if Jarvis said "je me mets en veille" without calling enter_standby, honor it!
+                        if not self.always_live and not pending_standby and STANDBY_SPEECH_REGEX.search(full_spoken):
+                            print("[GUARD] Mise en veille vocale détectée — retour en veille forcé.", flush=True)
+                            pending_standby = True
+
+                        if not pending_standby:
+                            correction = guard.evaluate_turn(full_spoken)
+                            if correction:
+                                print(f"[GUARD] {correction}", flush=True)
+                                await session.send_client_content(
+                                    turns=types.Content(
+                                        role="user",
+                                        parts=[types.Part(text=correction)],
+                                    ),
+                                    turn_complete=True,
+                                )
+                            else:
+                                guard.reset()
+                                turn_user_text.clear()
 
                         if pending_standby:
-                            deadline = time.monotonic() + 6.0
+                            deadline = time.monotonic() + 5.0
                             while self._has_pending_audio() and time.monotonic() < deadline:
                                 await asyncio.sleep(0.08)
+                            # Extra 350ms so hardware MME playback buffer finishes before sleep chime
+                            await asyncio.sleep(0.35)
                             self._standby_requested.set()
                             session_done.set()
                             return
@@ -638,19 +746,37 @@ class JarvisLiveAssistant:
                 if tool_call and getattr(tool_call, "function_calls", None):
                     asyncio.create_task(_execute_tool_batch(list(tool_call.function_calls)))
 
-    def _wait_for_wake_word(self) -> bool:
-        assert self.oww_model is not None
-        self.oww_model.reset()
-        self._wake_event.clear()
-
+    def _drain_standby_queue(self) -> None:
         while not self._standby_queue.empty():
             try:
                 self._standby_queue.get_nowait()
             except queue.Empty:
                 break
 
+    def _wait_for_wake_word(self) -> bool:
+        """Silero-VAD + multi-frame patience + post-standby cooldown wake-word loop."""
+        assert self.oww_model is not None
+        self._wake_event.clear()
+
+        # Reset openWakeWord + Silero VAD + pre-warm with silence (absorbs ~180ms of cooldown usefully)
+        self._reset_wake_model()
+        self._drain_standby_queue()
+
+        # Wait out post-standby cooldown completely so sleep chime / speaker tail NEVER re-triggers!
+        while not self._shutdown_event.is_set() and time.monotonic() < self._mute_mic_until:
+            if self._wake_event.is_set():
+                print("[Trigger] Raccourci clavier détecté !", flush=True)
+                return True
+            self._drain_standby_queue()
+            time.sleep(0.05)
+
+        self._drain_standby_queue()
+        consecutive_hits = 0
+        recent_rms: deque[float] = deque(maxlen=10)
+
         print(
-            f"\n[Veille — micro toujours ouvert] Dis '{self.model_key}' ou appuie sur '{self.hotkey}' (Ctrl+C pour quitter)...",
+            f"\n[Veille — Silero VAD={self.vad_threshold:.2f}, seuil={self.threshold:.2f}, patience={self.wake_patience}] "
+            f"Dis '{self.model_key}' ou '{self.hotkey}'...",
             flush=True,
         )
         while not self._shutdown_event.is_set():
@@ -661,18 +787,39 @@ class JarvisLiveAssistant:
                 mono = self._standby_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
+
+            rms = float(np.sqrt(np.mean(mono.astype(np.float32) ** 2)))
+            recent_rms.append(rms)
+
+            # NEVER pass patience= to openwakeword 0.6.0 (bugged deadlock); enforce patience ourselves!
             prediction = self.oww_model.predict(mono)
             score = max(prediction.values()) if prediction else 0.0
-            if score >= self.threshold:
-                detected = max(prediction, key=prediction.get)
-                print(f"[WakeWord] '{detected}' détecté (score={score:.2f}) !", flush=True)
-                return True
+            detected = max(prediction, key=prediction.get) if prediction else self.model_key
+            peak_recent_rms = max(recent_rms) if recent_rms else 0.0
+
+            if self.debug_wake and score >= 0.20:
+                print(
+                    f"[WakeDebug] {detected}={score:.2f} rms={rms:.0f} peak_rms={peak_recent_rms:.0f} hits={consecutive_hits}/{self.wake_patience}",
+                    flush=True,
+                )
+
+            if score >= self.threshold and peak_recent_rms >= self.min_speech_rms:
+                consecutive_hits += 1
+                if consecutive_hits >= self.wake_patience:
+                    print(
+                        f"[WakeWord] '{detected}' confirmé (score={score:.2f}, trames={consecutive_hits}, rms={peak_recent_rms:.0f}) !",
+                        flush=True,
+                    )
+                    return True
+            else:
+                consecutive_hits = 0
         return False
 
     def run(self, start_active: bool = False) -> None:
         engine_status = "UpDive connecté" if self.desktop.using_updive else "Moteur Windows intégré"
         print(
-            f"[Init] {engine_status} | Modèle: {self.model_name} | Vision écran: {self.enable_screen} | Echo-gate: {self.enable_echo_gate}",
+            f"[Init] {engine_status} | Modèle: {self.model_name} | Voix: {self.voice} | "
+            f"Vision: {self.enable_screen} ({self.screen_fps} FPS) | Echo-gate: {self.enable_echo_gate}",
             flush=True,
         )
 
@@ -728,19 +875,25 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Jarvis + UpDive: Native-API-First Grounded Windows Voice Assistant"
     )
-    parser.add_argument("--wake-word", default=DEFAULT_WAKE_WORD, help="openWakeWord model name or .onnx path")
-    parser.add_argument("--threshold", type=float, default=0.45, help="Wake-word sensitivity (default: 0.45)")
-    parser.add_argument("--model", default=DEFAULT_LIVE_MODEL, help="Gemini Live model ID (default: gemini-4-live)")
-    parser.add_argument("--voice", default=DEFAULT_VOICE, help="Gemini Live prebuilt voice (e.g. Kore, Puck, Fenrir)")
-    parser.add_argument("--hotkey", default=DEFAULT_HOTKEY, help="Global hotkey to activate Jarvis")
+    parser.add_argument("--config", default=None, help="Path to config.json (default: %LOCALAPPDATA%\\Jarvis\\config.json)")
+    parser.add_argument("--wake-word", default=None, help="openWakeWord model name or .onnx path")
+    parser.add_argument("--threshold", type=float, default=None, help="Wake-word confidence threshold (0.15-0.95)")
+    parser.add_argument("--vad-threshold", type=float, default=None, help="Silero VAD threshold (0 disables, default 0.35)")
+    parser.add_argument("--patience", type=int, default=None, help="Consecutive frames required to confirm wake word (default 2)")
+    parser.add_argument("--cooldown", type=float, default=None, help="Post-standby anti-reactivation cooldown in seconds (default 3.0)")
+    parser.add_argument("--model", default=None, help="Gemini Live model ID (default: gemini-4-live)")
+    parser.add_argument("--voice", default=None, help="Gemini Live prebuilt voice (Kore, Puck, Fenrir, Aoede...)")
+    parser.add_argument("--hotkey", default=None, help="Global hotkey to activate Jarvis")
     parser.add_argument("--mic-index", type=int, default=None, help="Input microphone device index")
     parser.add_argument("--speaker-index", type=int, default=None, help="Output speaker device index")
     parser.add_argument("--always-live", action="store_true", help="Stay continuously in Gemini Live recording mode")
+    parser.add_argument("--wake-mode", action="store_true", help="Force wake-word standby mode (overrides config default_mode)")
     parser.add_argument("--start-active", action="store_true", help="Start directly in Live mode, return to standby on exit")
     parser.add_argument("--no-screen", action="store_true", help="Disable live screen vision frames")
-    parser.add_argument("--fps", type=float, default=0.5, help="Screen capture FPS (default: 0.5)")
+    parser.add_argument("--fps", type=float, default=None, help="Screen capture FPS (default: 0.5)")
     parser.add_argument("--no-overlay", action="store_true", help="Disable UpDive visual overlay IPC")
-    parser.add_argument("--no-echo-gate", action="store_true", help="Disable laptop speaker echo gating (recommended with headphones)")
+    parser.add_argument("--no-echo-gate", action="store_true", help="Disable laptop speaker echo gating")
+    parser.add_argument("--debug-wake", action="store_true", help="Print wake-word near-miss scores for tuning")
     parser.add_argument("--list-mics", action="store_true", help="List available microphones and exit")
     parser.add_argument("--download-only", action="store_true", help="Download wake-word model and exit")
     return parser.parse_args()
@@ -748,32 +901,44 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    cfg = load_config(args.config)
+
     if args.list_mics:
         list_microphones()
         return
     if args.download_only:
         import openwakeword
 
+        ww = args.wake_word or cfg["wake_word"]
         try:
-            openwakeword.utils.download_models(model_names=[args.wake_word])
+            openwakeword.utils.download_models(model_names=[ww])
         except TypeError:
             openwakeword.utils.download_models()
-        print(f"Downloaded wake-word model: {args.wake_word}")
+        print(f"Downloaded wake-word model: {ww}")
         return
 
+    always_live = bool(args.always_live or (cfg["default_mode"] == "always_live" and not args.wake_mode))
     assistant = JarvisLiveAssistant(
-        wake_word=args.wake_word,
-        threshold=args.threshold,
-        model_name=args.model,
-        voice=args.voice,
-        hotkey=args.hotkey,
-        mic_index=args.mic_index,
-        speaker_index=args.speaker_index,
-        always_live=args.always_live,
-        enable_screen=not args.no_screen,
-        screen_fps=args.fps,
-        enable_overlay=not args.no_overlay,
-        enable_echo_gate=not args.no_echo_gate,
+        wake_word=args.wake_word if args.wake_word is not None else cfg["wake_word"],
+        threshold=args.threshold if args.threshold is not None else cfg["wake_threshold"],
+        vad_threshold=args.vad_threshold if args.vad_threshold is not None else cfg["vad_threshold"],
+        wake_patience=args.patience if args.patience is not None else cfg["wake_patience"],
+        post_standby_cooldown=args.cooldown if args.cooldown is not None else cfg["post_standby_cooldown"],
+        min_speech_rms=cfg["min_speech_rms"],
+        model_name=args.model if args.model is not None else cfg["model"],
+        voice=args.voice if args.voice is not None else cfg["voice"],
+        hotkey=args.hotkey if args.hotkey is not None else cfg["hotkey"],
+        mic_index=args.mic_index if args.mic_index is not None else cfg["mic_index"],
+        speaker_index=args.speaker_index if args.speaker_index is not None else cfg["speaker_index"],
+        always_live=always_live,
+        enable_screen=(not args.no_screen) and bool(cfg["enable_screen_vision"]),
+        screen_fps=args.fps if args.fps is not None else cfg["screen_fps"],
+        enable_overlay=(not args.no_overlay) and bool(cfg["enable_overlay"]),
+        enable_echo_gate=(not args.no_echo_gate) and bool(cfg["enable_echo_gate"]),
+        enable_chimes=bool(cfg["enable_chimes"]),
+        enable_pc_control=bool(cfg["enable_pc_control"]),
+        confirm_destructive=bool(cfg["confirm_destructive"]),
+        debug_wake=args.debug_wake,
     )
     assistant.run(start_active=args.start_active)
 

@@ -18,12 +18,14 @@ from google.genai import types
 from tools.browser_window import browser_action, scroll_active_window, window_action
 from tools.document_control import DocumentController
 from tools.guardrails import check_keyboard_policy
+from tools.productivity import clipboard_action, quick_pc_action, timer_alarm
 from tools.system_control import (
     audio_control,
     brightness_control,
     media_control,
     system_status,
 )
+from tools.ui_control import click_ui_element, list_ui_controls, type_into_field
 from tools.win32_input import (
     capture_window_thumbnail_gray,
     compute_delta_pct,
@@ -722,7 +724,151 @@ class ToolRegistry:
             )
         )
 
-        # --- 5. Last-Resort GUI Fallback & UpDive Overlay ---
+        # --- 5. Semantic UI Automation (Buttons, Tabs, Fields) & Productivity ---
+        self.register(
+            ToolSpec(
+                name="click_ui_element",
+                domain="ui_control",
+                mutating=True,
+                needs_post_frame=True,
+                description=(
+                    "PREFERRED tool to click ANY button, tab, menu item, checkbox, switch, dropdown, or link by NAME "
+                    "(e.g. 'Enregistrer', 'Lecture', 'Paramètres', 'Nouveau', 'Accepter'). Uses native Windows COM "
+                    "IUIAutomation6 patterns (InvokePattern/TogglePattern/SelectionItemPattern) in <50ms WITHOUT blind coordinates!"
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Spoken/visible label or partial name of the button/control."},
+                        "control_type": {
+                            "type": "STRING",
+                            "description": "Optional type hint: 'button', 'tab', 'checkbox', 'link', 'menuitem', 'edit', 'combobox', 'listitem'.",
+                        },
+                        "window_title": {"type": "STRING", "description": "Optional window title substring to focus first."},
+                        "action": {
+                            "type": "STRING",
+                            "enum": ["invoke", "click", "double_click", "right_click", "focus"],
+                            "description": "Default 'invoke' (uses native UIA Invoke/Toggle/Select pattern first).",
+                        },
+                    },
+                    "required": ["name"],
+                },
+                handler=lambda a: click_ui_element(**a, engine=self.bridge.engine),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="type_into_field",
+                domain="ui_control",
+                mutating=True,
+                needs_post_frame=True,
+                description=(
+                    "PREFERRED tool to type text into a named input box, search bar, or text field inside an open app "
+                    "(e.g. field_name='Rechercher', text='algèbre', submit=True). Focuses natively via UIA and types French Unicode cleanly."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "field_name": {"type": "STRING", "description": "Visible label/placeholder of the input field (e.g. 'Rechercher', 'Adresse', 'Message')."},
+                        "text": {"type": "STRING", "description": "Exact text to type."},
+                        "submit": {"type": "BOOLEAN", "description": "Press Enter after typing (default false)."},
+                        "clear_first": {"type": "BOOLEAN", "description": "Select-all and replace existing text (default true)."},
+                        "window_title": {"type": "STRING", "description": "Optional window title substring to focus first."},
+                    },
+                    "required": ["field_name", "text"],
+                },
+                handler=lambda a: type_into_field(**a, engine=self.bridge.engine),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="list_ui_controls",
+                domain="ui_control",
+                mutating=False,
+                needs_post_frame=False,
+                description=(
+                    "Fast (<60ms) semantic snapshot of all clickable buttons, tabs, fields, checkboxes, and links "
+                    "in the active or named window, returning exact name, type, and physical center [x, y]."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "window_title": {"type": "STRING", "description": "Optional target window title."},
+                        "filter_text": {"type": "STRING", "description": "Optional keyword filter."},
+                        "control_type": {"type": "STRING", "description": "Optional filter: 'button', 'edit', 'tab', 'checkbox', 'link', etc."},
+                        "limit": {"type": "INTEGER"},
+                    },
+                },
+                handler=lambda a: list_ui_controls(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="clipboard_action",
+                domain="productivity",
+                mutating=True,
+                read_only_actions=frozenset({"get"}),
+                needs_post_frame=False,
+                description="Read clipboard text, copy text to clipboard, copy current selection (Ctrl+C), or paste (Ctrl+V).",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["get", "set", "copy_selection", "paste"]},
+                        "text": {"type": "STRING", "description": "Text to put into clipboard (for action='set')."},
+                    },
+                    "required": ["action"],
+                },
+                handler=lambda a: clipboard_action(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="timer_alarm",
+                domain="productivity",
+                mutating=True,
+                read_only_actions=frozenset({"list"}),
+                needs_post_frame=False,
+                description="Set, list, or cancel a non-blocking Windows timer/reminder with chime alert.",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["set", "list", "cancel"]},
+                        "seconds": {"type": "INTEGER"},
+                        "minutes": {"type": "NUMBER"},
+                        "label": {"type": "STRING", "description": "Short label for the timer (e.g. 'Pause révision')."},
+                    },
+                    "required": ["action"],
+                },
+                handler=lambda a: timer_alarm(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="quick_pc_action",
+                domain="productivity",
+                mutating=True,
+                needs_post_frame=False,
+                description="Instant Windows quick actions: lock_screen, show_desktop (Win+D), task_view (Win+Tab), or screenshot_to_desktop.",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {
+                            "type": "STRING",
+                            "enum": ["lock_screen", "show_desktop", "task_view", "screenshot_to_desktop"],
+                        }
+                    },
+                    "required": ["action"],
+                },
+                handler=lambda a: quick_pc_action(**a),
+            )
+        )
+
+        # --- 6. Last-Resort GUI Fallback & UpDive Overlay ---
         self.register(
             ToolSpec(
                 name="get_screen_info",
@@ -737,33 +883,14 @@ class ToolRegistry:
 
         self.register(
             ToolSpec(
-                name="inspect_ui_tree",
-                domain="gui",
-                mutating=False,
-                needs_post_frame=False,
-                description="Inspect Windows UI Automation elements of the active/target window to obtain exact physical coordinates center [x, y] before clicking.",
-                parameters={
-                    "type": "OBJECT",
-                    "properties": {
-                        "hwnd": {"type": "INTEGER"},
-                        "max_depth": {"type": "INTEGER"},
-                        "max_elements": {"type": "INTEGER"},
-                    },
-                },
-                handler=lambda a: self.bridge.engine.inspect_ui_tree(**a),
-            )
-        )
-
-        self.register(
-            ToolSpec(
                 name="mouse_action",
                 domain="gui",
                 mutating=True,
                 needs_post_frame=True,
                 description=(
-                    "LAST-RESORT GUI mouse tool ONLY when no native tool exists (click, double_click, right_click, move, drag). "
-                    "ALWAYS call inspect_ui_tree first. NEVER use for scrolling (use scroll_active_window), volume, brightness, "
-                    "media, browser tabs, PDF pages, or opening files/apps."
+                    "LAST-RESORT GUI mouse tool ONLY when click_ui_element cannot target a canvas/custom widget. "
+                    "ALWAYS call list_ui_controls first. NEVER use for named buttons (use click_ui_element), scrolling "
+                    "(use scroll_active_window), volume, brightness, media, browser tabs, PDF pages, or opening files/apps."
                 ),
                 parameters={
                     "type": "OBJECT",
