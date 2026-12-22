@@ -1,0 +1,19 @@
+[project]
+name = "jarvis-updive-voice"
+version = "0.2.0"
+description = "Always-listening ultra-low-latency Windows voice assistant combining openWakeWord, Gemini 4 Live API, and UpDive desktop control."
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "openwakeword>=0.6.0",
+    "onnxruntime>=1.19.0",
+    "sounddevice>=0.5.0",
+    "numpy>=1.26.0,<2.0.0",
+    "google-genai>=3.8.0",
+    "keyboard>=0.13.5",
+    "mss>=9.0.0",
+    "pillow>=10.0.0",
+    "pyautogui>=0.9.54",
+    "pyperclip>=1.9.0",
+    "pywinauto>=0.6.8",
+    "psutil>=6.0.0",
+]
