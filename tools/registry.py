@@ -19,7 +19,7 @@ from tools.browser_window import browser_action, scroll_active_window, window_ac
 from tools.document_control import DocumentController
 from tools.guardrails import check_keyboard_policy
 from tools.productivity import clipboard_action, quick_pc_action, timer_alarm
-from tools.reasoning import deep_think_and_research, get_workspace_context
+from tools.reasoning import deep_think_and_research, get_workspace_context, verify_screen_visual
 from tools.system_control import (
     audio_control,
     brightness_control,
@@ -803,6 +803,24 @@ class ToolRegistry:
                     "required": ["question"],
                 },
                 handler=lambda a: deep_think_and_research(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="verify_screen_visual",
+                domain="verification",
+                mutating=False,
+                needs_post_frame=False,
+                description="MANDATORY real screenshot verification whenever user doubts/asks if something is displayed or at page N (never rely on memory or OCR alone!).",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "expectation": {"type": "STRING", "description": "What to verify on screen e.g. 'PDF PHYSH1001_MS_Ch02 à la page 27'"},
+                    },
+                    "required": ["expectation"],
+                },
+                handler=lambda a: verify_screen_visual(**a),
             )
         )
 

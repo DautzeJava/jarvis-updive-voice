@@ -710,8 +710,46 @@ class FastFileNavigator:
         if not norm_q:
             return {"ok": False, "error": "Requête de recherche vide.", "results": []}
 
-        # Keep single-digit numbers ("TD 1", "chapitre 2") alongside words >= 2 chars
-        tokens = [t for t in norm_q.split() if len(t) >= 2 or t.isdigit()]
+        # Strip spoken French filler words & expand chapter/subject abbreviations ("chapitre 2" -> ch02/chap2)
+        _STOP = {
+            "mon", "ma", "mes", "le", "la", "les", "de", "du", "des", "un", "une",
+            "sur", "dans", "avec", "pour", "cours", "fichier", "document", "dossier",
+            "pdf", "tout", "court", "slide", "slides",
+        }
+        raw_tokens = [t for t in norm_q.split() if len(t) >= 2 or t.isdigit()]
+        tokens = [t for t in raw_tokens if t not in _STOP] or raw_tokens
+
+        # Build synonym groups for each meaningful token (e.g. "chapitre" + "2" -> matches ch02/chap2/chapitre 2)
+        token_groups: list[tuple[str, ...]] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("chapitre", "chap", "ch") and i + 1 < len(tokens) and tokens[i + 1].isdigit():
+                num = tokens[i + 1]
+                num2 = num.zfill(2)
+                token_groups.append((f"ch{num2}", f"ch{num}", f"chap{num2}", f"chap{num}", f"chapitre {num}", f"chap {num}"))
+                i += 2
+                continue
+            if tok == "physique":
+                token_groups.append(("physique", "phys"))
+            elif tok == "mathematiques" or tok == "maths":
+                token_groups.append(("math", "maths", "mathematique"))
+            elif tok == "informatique":
+                token_groups.append(("info", "informatique"))
+            elif tok == "chimie":
+                token_groups.append(("chimie", "chim"))
+            else:
+                token_groups.append((tok,))
+            i += 1
+
+        def _matches_all_groups(rel_text: str) -> bool:
+            return bool(token_groups) and all(any(alt in rel_text for alt in grp) for grp in token_groups)
+
+        def _group_coverage(rel_text: str) -> float:
+            if not token_groups:
+                return 0.0
+            hits = sum(1 for grp in token_groups if any(alt in rel_text for alt in grp))
+            return hits / float(len(token_groups))
 
         folder_path: Path | None = None
         if folder:
@@ -728,18 +766,19 @@ class FastFileNavigator:
         seen_paths: set[str] = set()
 
         # Layer 1: Voidtools Everything CLI (full-disk instant MFT)
-        for item in self._query_everything(query, file_type=file_type, folder_path=folder_path, limit=30):
+        for item in self._query_everything(" ".join(tokens), file_type=file_type, folder_path=folder_path, limit=30):
             key = item.path.lower()
             if key not in seen_paths:
                 seen_paths.add(key)
                 candidates.append(item)
 
-        # Layer 2: In-memory RAM index with fast pre-filter + C++ RapidFuzz fallback
+        # Layer 2: In-memory RAM index with smart synonym-group matching + partial path fallback + RapidFuzz
         with self._lock:
             snapshot = list(self._entries)
 
         filtered: list[IndexedEntry] = []
         fast_hits: list[IndexedEntry] = []
+        partial_hits: list[tuple[float, IndexedEntry]] = []
         for item in snapshot:
             if folder_prefix and not _path_is_under(item.path.lower(), folder_prefix):
                 continue
@@ -748,20 +787,32 @@ class FastFileNavigator:
             key = item.path.lower()
             if key in seen_paths:
                 continue
-            if norm_q in item.norm_name or (tokens and all(t in item.norm_rel for t in tokens)):
+            if norm_q in item.norm_name or _matches_all_groups(item.norm_rel):
                 seen_paths.add(key)
                 fast_hits.append(item)
             else:
-                filtered.append(item)
+                cov = _group_coverage(item.norm_rel)
+                if len(token_groups) >= 2 and cov >= 0.65:
+                    partial_hits.append((cov, item))
+                else:
+                    filtered.append(item)
 
         candidates.extend(fast_hits)
+        if len(candidates) < 15 and partial_hits:
+            partial_hits.sort(key=lambda pair: (-pair[0], -pair[1].mtime))
+            for _cov, item in partial_hits[:20]:
+                key = item.path.lower()
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    candidates.append(item)
 
         if len(candidates) < 25 and filtered:
-            min_len = max(3, int(len(norm_q) * 0.55))
+            cleaned_q = " ".join(tokens)
+            min_len = max(3, int(len(cleaned_q) * 0.45))
             fuzzy_pool = [e for e in filtered if len(e.norm_name) >= min_len]
             name_list = [e.norm_name for e in fuzzy_pool]
             fuzzy_hits = process.extract(
-                norm_q,
+                cleaned_q,
                 name_list,
                 scorer=fuzz.partial_ratio,
                 score_cutoff=75.0,
@@ -775,8 +826,15 @@ class FastFileNavigator:
                     candidates.append(item)
 
         scored: list[tuple[float, IndexedEntry]] = []
+        cleaned_q = " ".join(tokens)
         for item in candidates:
-            score = self._score_entry(norm_q, tokens, item)
+            score = self._score_entry(cleaned_q, tokens, item)
+            if _matches_all_groups(item.norm_rel):
+                score = max(score, 86.0 if not item.is_dir else 80.0)
+            elif len(token_groups) >= 2:
+                cov = _group_coverage(item.norm_rel)
+                if cov >= 0.65:
+                    score = max(score, round(60.0 + cov * 22.0, 1))
             if score >= 55.0:
                 scored.append((score, item))
 

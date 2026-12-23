@@ -171,6 +171,90 @@ def deep_think_and_research(
     return {"ok": False, "verified": False, "error": f"Module de réflexion indisponible ({last_err})."}
 
 
+def verify_screen_visual(expectation: str) -> dict[str, Any]:
+    """Take a REAL live screenshot and visually verify whether the user's expectation is truly shown on screen.
+
+    Uses fast gemini-3.5-flash-lite with a strict skeptical verification prompt so Jarvis NEVER insists
+    'Si, c'est affiché' or 'Si, on est à la page 27' without looking at a real screenshot first!
+    """
+    exp = (expectation or "").strip()
+    if not exp:
+        return {"ok": False, "verified": False, "error": "Précise ce qu'il faut vérifier à l'écran (expectation)."}
+
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        return {"ok": False, "verified": False, "error": "GEMINI_API_KEY non configurée."}
+
+    fg = get_foreground_window_info()
+    jpg = _capture_high_res_jpeg(max_width=1280, quality=72)
+    if not jpg:
+        return {"ok": False, "verified": False, "error": "Impossible de capturer l'écran."}
+
+    sys_inst = (
+        "Tu es un vérificateur visuel SCEPTIQUE et 100% honnête. Regarde UNIQUEMENT cette capture d'écran réelle.\n"
+        "Commence TOUJOURS ta réponse par exactement 'VRAI:' ou 'FAUX:', suivi d'une phrase courte en français "
+        "décrivant ce qui est RÉELLEMENT affiché (application, titre/site, numéro de page exact si PDF).\n"
+        "Règle stricte : réponds FAUX si l'écran montre une recherche Google, un autre onglet, une autre page, "
+        "une autre fenêtre, ou si tu ne vois pas clairement la preuve visuelle demandée."
+    )
+    input_parts: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                f"Fenêtre active Windows : '{fg.get('title', '')}' ({fg.get('process', '')}).\n"
+                f"Vérifie visuellement sur cette capture si : {exp}"
+            ),
+        },
+        {
+            "type": "image",
+            "data": base64.b64encode(jpg).decode("ascii"),
+            "mime_type": "image/jpeg",
+            "resolution": "high",
+        },
+    ]
+
+    client = _get_genai_client(api_key)
+    last_err = ""
+    for model in FAST_MODELS:
+        try:
+            gen_cfg: dict[str, Any] = {"max_output_tokens": 900 if model == "gemini-4-helium" else 220}
+            if model == "gemini-4-helium":
+                gen_cfg["thinking_level"] = "low"
+            interaction = client.interactions.create(
+                model=model,
+                system_instruction=sys_inst,
+                input=input_parts,
+                generation_config=gen_cfg,
+                store=False,
+                timeout=12.0,
+            )
+            answer = (interaction.output_text or "").strip()
+            if answer:
+                upper = answer.upper().lstrip()
+                matches = upper.startswith("VRAI")
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "screenshot_taken": True,
+                    "screen_attached": True,
+                    "visual_matches": matches,
+                    "active_window": fg,
+                    "what_is_actually_visible": answer,
+                    "model": model,
+                }
+        except Exception as exc:
+            last_err = f"{model}: {exc}"
+            continue
+
+    return {
+        "ok": False,
+        "verified": False,
+        "screenshot_taken": True,
+        "active_window": fg,
+        "error": f"Vérification visuelle indisponible ({last_err}).",
+    }
+
+
 def get_workspace_context(doc_controller: Any | None = None) -> dict[str, Any]:
     """Parallel, compact one-shot situational snapshot (-65% latency & -65% tokens)."""
     with ThreadPoolExecutor(max_workers=4) as pool:

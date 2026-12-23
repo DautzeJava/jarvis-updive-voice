@@ -387,6 +387,9 @@ class JarvisLiveAssistant:
             "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir exécutée et reçu ok=true. "
             "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name). "
             "Si ok=false, ambiguous=true ou verified=false, dis-le sobrement.\n"
+            "VÉRIFICATION VISUELLE OBLIGATOIRE : si l'utilisateur doute, te contredit ou demande si quelque chose est bien affiché/ouvert/à la page N "
+            "('tu l'as pas affiché', 'tu y es pas', 'tu hallucines', 't'es sûr ?'), ne réponds JAMAIS 'si' ou 'oui' de mémoire et ne te fie pas au seul OCR : "
+            "appelle D'ABORD verify_screen_visual(expectation=...) pour prendre une vraie capture d'écran et vérifier visuellement.\n"
             "RÈGLES CLÉS : préfère list_ui_controls(@eN)+click_ui_element(ref/name) ou click_screen_text (OCR local 0 token) avant mouse_action ; "
             "jamais keyboard_action pour volume/médias/scroll/onglets/PDF ; perplexity_search pour le web ; deep_think_and_research pour réflexion/analyse.\n"
             f"{confirm_rule}\n"
@@ -732,6 +735,7 @@ class JarvisLiveAssistant:
                             turn_output_text.clear()
                             turn_user_text.clear()
                         turn_user_text.append(in_tx.text)
+                        guard.record_user_text("".join(turn_user_text))
                         _print_stream("Toi", in_tx.text)
 
                     out_tx = getattr(content, "output_transcription", None)

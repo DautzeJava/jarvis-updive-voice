@@ -22,7 +22,7 @@ from tools.browser_window import list_browser_tabs
 from tools.document_control import DocumentController, _resolve_default_pdf_viewer
 from tools.guardrails import TurnActionGuard
 from tools.productivity import clipboard_action, timer_alarm
-from tools.reasoning import deep_think_and_research, get_workspace_context
+from tools.reasoning import deep_think_and_research, get_workspace_context, verify_screen_visual
 from tools.registry import _compact_result
 from tools.screen_ocr import find_screen_text, is_ocr_available
 from tools.system_control import audio_control, brightness_control, system_status
@@ -68,6 +68,7 @@ def test_registry_and_blocking_schemas() -> None:
     assert "find_screen_text" in names and "click_screen_text" in names
     assert "clipboard_action" in names and "timer_alarm" in names and "quick_pc_action" in names
     assert "deep_think_and_research" in names and "get_workspace_context" in names and "read_pdf_page" in names
+    assert "verify_screen_visual" in names
     assert "perplexity_search" in names and "firecrawl_scrape" in names and "playwright_automate" in names
     for d in decls:
         assert d.behavior == types.Behavior.BLOCKING, f"{d.name} is NOT BLOCKING!"
@@ -129,10 +130,34 @@ def test_turn_action_guard_and_standby_net() -> None:
     g = TurnActionGuard()
     assert g.evaluate_turn("Je t'affiche les résultats de recherche à l'écran.") is not None
 
+    # Vector 5: User challenge anti-denial (must take real screenshot before saying "Si/Oui"!)
+    g = TurnActionGuard()
+    g.record_user_text("Ouais bah non, tu y es pas.")
+    c_ch1 = g.evaluate_turn("Si, je suis à la page 27.")
+    assert c_ch1 is not None and "verify_screen_visual" in c_ch1
+
+    # OCR alone is NOT enough when user says "Tu hallucines / Tu l'as pas affiché"!
+    g = TurnActionGuard()
+    g.record_user_text("Non, non, tu hallucines, tu l'as pas affiché.")
+    g.record_outcome("find_screen_text", "ui_control", mutating=False, result={"ok": True, "verified": True})
+    c_ch2 = g.evaluate_turn("Oui, la page 27 est bien affichée à l'écran.")
+    assert c_ch2 is not None and "verify_screen_visual" in c_ch2
+
+    # Real screenshot check satisfies Vector 5
+    g = TurnActionGuard()
+    g.record_user_text("Tu l'as pas affiché.")
+    g.record_outcome(
+        "verify_screen_visual",
+        "verification",
+        mutating=False,
+        result={"ok": True, "verified": True, "screenshot_taken": True, "visual_matches": True},
+    )
+    assert g.evaluate_turn("Oui, le document est bien affiché à l'écran.") is None
+
     # Standby speech safety net
     assert STANDBY_SPEECH_REGEX.search("Au revoir ! Je me remets en veille.")
     assert STANDBY_SPEECH_REGEX.search("D'accord, je me mets en veille.")
-    print("[PASS] TurnActionGuard (6 vectors) & Standby Speech safety net verified.")
+    print("[PASS] TurnActionGuard (7 vectors incl. User Challenge Screenshot Guard) & Standby Speech safety net verified.")
 
 
 def test_silero_vad_wakeword_silence() -> None:
@@ -237,10 +262,18 @@ def test_native_audio_brightness_and_pdf() -> None:
     )
     assert fast["ok"] and "42" in fast["answer"], f"Unexpected fast result: {fast}"
     assert fast["model"] == "gemini-3.5-flash-lite", f"Expected gemini-3.5-flash-lite for fast, got {fast['model']}"
+    # Verify live skeptical screenshot verification works and catches false claims!
+    vis = verify_screen_visual("Une recherche Google sur la recette des crêpes est affichée en plein écran")
+    assert vis["ok"] and vis["screenshot_taken"] and vis["visual_matches"] is False, f"Unexpected visual check: {vis}"
+
+    # Verify natural spoken French file search ("cours physique magnétostatique chapitre 2") finds PHYSH1001_MS_Ch02.pdf!
+    bridge = UpDiveDesktopBridge(enable_overlay=False)
+    fs = bridge.navigator.search_files("cours physique magnétostatique chapitre 2", file_type="pdf")
+    assert fs["ok"] and any("ch02" in r["name"].lower() for r in fs["results"]), f"Natural French PDF search missed Ch02: {fs}"
     print(
         f"[PASS] Core Audio (orig={orig_vol}%), Brightness ({bri['brightness_percent']}%), "
-        f"PDF ({viewer_name}, search={sr['elapsed_ms']}ms, read_page=OK), "
-        f"WorkspaceContext ({len(ctx['browser_tabs'])} browser tabs), "
+        f"PDF ({viewer_name}, search={sr['elapsed_ms']}ms, read_page=OK, Ch02_1st_try={fs['results'][0]['name']}), "
+        f"VisualCheck (matches={vis['visual_matches']}, {vis['model']}), "
         f"Fast ({fast['model']} -> {fast['answer'].strip()}), "
         f"Reasoning ({think['model']} -> {think['answer'].strip()})."
     )

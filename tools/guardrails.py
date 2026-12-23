@@ -14,6 +14,27 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
+# Detects when the user challenges, doubts, or asks Jarvis to verify what is actually displayed on screen
+USER_CHALLENGE_REGEX = re.compile(
+    r"\b("
+    r"tu (?:n')?(?:y es|l'as|as) pas|t'(?:y es|as) pas|pas affich[eé]|pas ouvert|pas [àa] la page|"
+    r"hallucin|c'est faux|pas bon|je (?:ne )?vois pas|t'es s[ûu]r|tu es s[ûu]r|v[eé]rifie|"
+    r"regarde l'[eé]cran|pense qu'on est|non[, ]+non|non pas|il est o[ùu]|elle est o[ùu]|"
+    r"tu t'es tromp[eé]|t'es pas dessus|tu n'es pas dessus|c'est pas (?:la bonne|le bon|[çc]a)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+# Detects when Jarvis insists something IS visible/open/at page N without looking at a screenshot
+VISUAL_AFFIRMATION_REGEX = re.compile(
+    r"\b("
+    r"oui|si|pourtant|bien affich[eé]e?s?|bien ouverte?s?|bien [àa] la page|bien visible|"
+    r"est (?:bien )?affich[eé]e?|l'[eé]cran affiche|je confirme|nous sommes (?:bien )?[àa] la page|"
+    r"je suis (?:bien )?[àa] la page|tu es (?:bien )?[àa] la page"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
 # Prevents false positives when Jarvis honestly reports an error, asks a question, or explains why it failed
 NEGATIVE_OR_QUESTION_REGEX = re.compile(
     r"\b("
@@ -146,6 +167,7 @@ class ToolOutcome:
     ok: bool
     verified: bool
     ambiguous: bool = False
+    screen_verified: bool = False
 
 
 @dataclass
@@ -178,6 +200,11 @@ class TurnActionGuard:
                 ok=bool(result.get("ok", False)),
                 verified=bool(result.get("verified", result.get("ok", False))),
                 ambiguous=bool(result.get("ambiguous", False)),
+                screen_verified=bool(
+                    result.get("screenshot_taken")
+                    or result.get("screen_attached")
+                    or tool == "verify_screen_visual"
+                ),
             )
         )
 
@@ -192,9 +219,23 @@ class TurnActionGuard:
         return found
 
     def evaluate_turn(self, full_spoken_text: str) -> str | None:
-        """Return a corrective system prompt message if Jarvis hallucinated an action, else None."""
+        """Return a corrective system prompt message if Jarvis hallucinated an action or denied a user challenge."""
         if self.correction_sent:
             return None
+
+        # Vector 5 (CRITICAL): User doubted/challenged what is on screen ("tu y es pas", "tu l'as pas affiché",
+        # "tu hallucines"), and Jarvis insisted ("si", "oui, bien affiché") WITHOUT taking a real screenshot!
+        if self.last_user_text and USER_CHALLENGE_REGEX.search(self.last_user_text):
+            has_visual_check = any(o.screen_verified and o.ok for o in self.outcomes)
+            if not has_visual_check and full_spoken_text and not NEGATIVE_OR_QUESTION_REGEX.search(full_spoken_text):
+                if VISUAL_AFFIRMATION_REGEX.search(full_spoken_text) or self.detect_claimed_domains(full_spoken_text):
+                    self.correction_sent = True
+                    return (
+                        "ALERTE SYSTÈME CRITIQUE : L'utilisateur conteste ou vérifie ce qui est affiché à l'écran, "
+                        "mais tu as répondu 'oui/si' SANS prendre de capture visuelle ! "
+                        "Appelle OBLIGATOIREMENT verify_screen_visual(expectation=...) MAINTENANT pour regarder "
+                        "une vraie capture d'écran avant de répondre, et reconnais honnêtement ton erreur si l'écran montre autre chose."
+                    )
 
         claimed = self.detect_claimed_domains(full_spoken_text)
         if not claimed:

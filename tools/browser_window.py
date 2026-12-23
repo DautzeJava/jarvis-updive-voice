@@ -49,6 +49,7 @@ from tools.win32_input import (
     is_window_offscreen,
     rescue_window_to_primary_monitor,
     send_chord,
+    send_mouse_click,
     send_vk,
     send_wheel_smooth,
     snap_window,
@@ -427,18 +428,33 @@ def scroll_active_window(
     else:
         return {"ok": False, "verified": False, "error": f"Direction de scroll inconnue : '{dir_norm}'"}
 
-    time.sleep(0.18)
+    time.sleep(0.11)
     after_thumb = capture_window_thumbnail_gray(hwnd)
     delta_pct = compute_delta_pct(before_thumb, after_thumb)
 
     method = "wheel" if dir_norm in ("down", "up") else "key"
-    if delta_pct < 0.15 and dir_norm in ("down", "up"):
-        send_vk(VK_NEXT if dir_norm == "down" else VK_PRIOR, count=1)
-        time.sleep(0.18)
-        after_thumb = capture_window_thumbnail_gray(hwnd)
-        delta_pct = compute_delta_pct(before_thumb, after_thumb)
-        if delta_pct >= 0.15:
-            method = "page_key_fallback"
+    if delta_pct < 0.15 and dir_norm in ("down", "up", "page_down", "page_up"):
+        # If focus was trapped in browser URL bar/toolbar, click safe left margin inside client pane then retry!
+        if center:
+            safe_x = max(20, center[0] - 260)
+            send_mouse_click(safe_x, center[1], button="left", clicks=1)
+            time.sleep(0.04)
+        if dir_norm in ("down", "up"):
+            notches = SCROLL_NOTCHES.get(amt_norm, 6) * reps
+            total_delta = (-notches if dir_norm == "down" else notches) * WHEEL_DELTA
+            send_wheel_smooth(total_delta, steps=min(10, max(4, notches)), stop_event=stop_event)
+            time.sleep(0.10)
+            after_thumb = capture_window_thumbnail_gray(hwnd)
+            delta_pct = compute_delta_pct(before_thumb, after_thumb)
+            if delta_pct >= 0.15:
+                method = "focus_click_wheel"
+        if delta_pct < 0.15:
+            send_vk(VK_NEXT if dir_norm in ("down", "page_down") else VK_PRIOR, count=reps if "page" in dir_norm else 1)
+            time.sleep(0.12)
+            after_thumb = capture_window_thumbnail_gray(hwnd)
+            delta_pct = compute_delta_pct(before_thumb, after_thumb)
+            if delta_pct >= 0.15:
+                method = "page_key_fallback"
 
     moved = delta_pct >= 0.15
     at_boundary = None

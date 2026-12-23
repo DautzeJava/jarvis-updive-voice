@@ -48,6 +48,7 @@ from tools.win32_input import (
     get_foreground_window_info,
     get_window_info,
     send_chord,
+    send_mouse_click,
     send_unicode_text,
     send_vk,
     send_wheel_smooth,
@@ -488,8 +489,19 @@ class DocumentController:
             page_elem = None
             page_val_before: str | None = None
 
-            reject_tokens = ("address", "adresse", "omnibox", "url", "search", "recherch", "find")
-            accept_tokens = ("page number", "numero de page", "jump to page", "aller a la page", "page")
+            reject_tokens = (
+                "address",
+                "adresse",
+                "omnibox",
+                "url",
+                "search",
+                "recherch",
+                "find",
+                "google",
+                "opera",
+                "bar",
+            )
+            accept_tokens = ("page number", "numero de page", "jump to page", "aller a la page")
 
             for i in range(edits.Length):
                 el = edits.GetElement(i)
@@ -512,22 +524,25 @@ class DocumentController:
                     if val_str.startswith(("file://", "http://", "https://")) and ".pdf" in val_str.lower():
                         address_url = val_str
 
-                    if any(tok in name_norm for tok in reject_tokens) or val_str.startswith(("http", "file:", "opera:", "edge:", "chrome:")):
+                    if any(tok in name_norm for tok in reject_tokens) or any(tok in auto_id for tok in reject_tokens):
+                        continue
+                    if val_str.startswith(("http", "file:", "opera:", "edge:", "chrome:", "about:")):
                         continue
 
                     brect = el.CurrentBoundingRectangle
                     ew = brect.right - brect.left
                     eh = brect.bottom - brect.top
 
+                    # STRICT check: NEVER match generic auto_id="input" or wide address/search bars!
+                    is_numeric_val = bool(re.fullmatch(r"\d{1,5}", val_str))
+                    is_small_toolbar_box = (18 <= ew <= 140) and (14 <= eh <= 52) and (brect.top <= top_band)
                     is_named_page = any(tok in name_norm for tok in accept_tokens) or auto_id in (
                         "pageselector",
                         "pagenumber",
                         "page-input",
-                        "input",
                     )
-                    is_numeric_box = bool(re.fullmatch(r"\d{1,5}", val_str)) and (18 <= ew <= 170) and (14 <= eh <= 60) and (brect.top <= top_band)
 
-                    if is_named_page or is_numeric_box:
+                    if is_small_toolbar_box and (is_numeric_val or is_named_page):
                         page_elem = el
                         page_val_before = val_str
                         break
@@ -544,23 +559,47 @@ class DocumentController:
                     "address_url": address_url,
                 }
 
-            # Set target page cleanly
+            # Click exact center of the verified small PDF page input AND verify keyboard focus BEFORE typing!
+            title_before = get_window_info(hwnd).get("title", "")
             page_str = str(target_page)
             try:
+                brect = page_elem.CurrentBoundingRectangle
+                cx = int((brect.left + brect.right) // 2)
+                cy = int((brect.top + brect.bottom) // 2)
+                if cx > 0 and cy > 0:
+                    send_mouse_click(cx, cy, button="left", clicks=1)
+                    time.sleep(0.05)
                 page_elem.SetFocus()
-                time.sleep(0.05)
+                time.sleep(0.04)
             except Exception:
                 pass
 
-            # Try typing directly inside focused Edit control (triggers Chromium/React listeners reliably!)
+            # Safety gate: NEVER send Ctrl+A + Enter if the page input does NOT actually have keyboard focus!
+            has_focus = False
+            try:
+                has_focus = bool(page_elem.CurrentHasKeyboardFocus)
+            except Exception:
+                has_focus = False
+            if not has_focus:
+                return {
+                    "found": False,
+                    "error": "Le champ page PDF n'a pas pu recevoir le focus clavier (évite la barre d'adresse).",
+                    "address_url": address_url,
+                }
+
             send_chord([VK_CONTROL, ord("A")])
             time.sleep(0.03)
             send_unicode_text(page_str)
             time.sleep(0.04)
             send_vk(VK_RETURN)
-            time.sleep(0.18)
+            time.sleep(0.20)
 
-            # Read back verified page value!
+            # Verify BOTH exact page readback AND that the window did NOT navigate away (e.g. to Google Search!)
+            title_after = get_window_info(hwnd).get("title", "")
+            navigated_away = (
+                (".pdf" in title_before.lower() and ".pdf" not in title_after.lower())
+                or ("google" in title_after.lower() and "google" not in title_before.lower())
+            )
             after_val = ""
             try:
                 pat = page_elem.GetCurrentPattern(UIA_VALUE_PATTERN_ID)
@@ -572,12 +611,13 @@ class DocumentController:
             except Exception:
                 pass
 
-            verified = after_val == page_str
+            verified = (after_val == page_str) and not navigated_away
             return {
                 "found": True,
                 "page_before": page_val_before,
                 "page_after": after_val or None,
                 "page_verified": verified,
+                "navigated_away": navigated_away,
                 "address_url": address_url,
             }
         except Exception as exc:
@@ -677,29 +717,47 @@ class DocumentController:
                 time.sleep(0.06)
                 send_vk(VK_ESCAPE)
             else:
-                # Chromium (Opera GX, Edge, Chrome, Brave) & Firefox -> COM IUIAutomation page box first!
+                # Chromium (Opera GX, Edge, Chrome, Brave) & Firefox:
+                # PRIORITY 1 (100% deterministic, NEVER touches address bar / Google Search!):
+                # If we know the local PDF path matching this document, jump directly via `#page=N`!
+                known_pdf = pdf_path or self._last_opened_pdf
+                if known_pdf and Path(known_pdf).is_file():
+                    stem_match = (
+                        bool(pdf_path)
+                        or (normalize_text(Path(known_pdf).stem)[:10] in normalize_text(title))
+                        or (window_title and normalize_text(Path(known_pdf).stem)[:10] in normalize_text(window_title))
+                        or (".pdf" in title.lower())
+                    )
+                    if stem_match:
+                        return self.open_pdf(known_pdf, page=target_pg)
+
+                # PRIORITY 2: Strict COM IUIAutomation page box (ONLY accepted if page_verified==True & not navigated away!)
                 uia = self._uia_find_page_edit_and_set(hwnd, target_page=target_pg)
-                after_thumb = capture_window_thumbnail_gray(hwnd)
-                delta = compute_delta_pct(before_thumb, after_thumb)
-                if uia.get("found") and (uia.get("page_verified") or delta >= 0.4):
+                if uia.get("found") and uia.get("page_verified") and not uia.get("navigated_away"):
                     self._last_opened_page = target_pg
                     return {
                         "ok": True,
-                        "verified": bool(uia.get("page_verified") or delta >= 0.4),
+                        "verified": True,
                         "method": "uia_page_input",
                         "window": title,
                         "page_requested": target_pg,
                         "page_before": uia.get("page_before"),
                         "page_after": uia.get("page_after"),
-                        "window_delta_pct": delta,
                     }
 
-                # Fallback 2: If we know the local PDF path (or extracted file:// URL), re-open directly at #page=N!
-                known_pdf = pdf_path or self._last_opened_pdf
-                if known_pdf and Path(known_pdf).is_file():
-                    return self.open_pdf(known_pdf, page=target_pg)
+                # PRIORITY 3: If UIA extracted a file:// PDF URL, open it directly at #page=N
+                addr_url = str(uia.get("address_url") or "")
+                if addr_url.lower().startswith("file://") and ".pdf" in addr_url.lower():
+                    try:
+                        import urllib.parse
 
-                # Fallback 3: Page 1 -> Home
+                        local_p = urllib.parse.unquote(urllib.parse.urlparse(addr_url).path).lstrip("/")
+                        if Path(local_p).is_file():
+                            return self.open_pdf(local_p, page=target_pg)
+                    except Exception:
+                        pass
+
+                # PRIORITY 4: Page 1 -> Home
                 if target_pg == 1:
                     send_vk(VK_HOME)
                 else:
@@ -708,8 +766,9 @@ class DocumentController:
                         "verified": False,
                         "window": title,
                         "error": (
-                            f"Le champ numéro de page n'est pas accessible dans '{title}' et le chemin du fichier PDF n'est pas connu. "
-                            "Utilise open_file_or_folder(query_or_path=..., file_type='pdf', page=N) pour l'ouvrir directement à la bonne page."
+                            f"Impossible de changer de page de manière fiable dans '{title}' "
+                            "(le champ numéro de page n'a pas confirmé le changement). "
+                            "Utilise open_file_or_folder(query_or_path=..., file_type='pdf', page=N) pour ouvrir directement la page."
                         ),
                     }
 
