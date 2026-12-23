@@ -78,12 +78,13 @@ def _find_window(title_substring: str | None = None, hwnd: int | None = None) ->
             return info
     if title_substring:
         needle = normalize_text(title_substring)
-        for w in enumerate_windows(include_minimized=True):
+        wins = enumerate_windows(include_minimized=True)
+        for w in wins:
             if needle in normalize_text(w["title"]) or needle in w["process"].lower():
                 return w
-        # Fuzzy fallback on window titles & process names
+        # Fuzzy fallback on window titles & process names (reusing single enumerate_windows call!)
         best: tuple[float, dict[str, Any]] | None = None
-        for w in enumerate_windows(include_minimized=True):
+        for w in wins:
             sc = max(
                 fuzz.partial_ratio(needle, normalize_text(w["title"])),
                 fuzz.WRatio(needle, normalize_text(w["process"].replace(".exe", ""))),
@@ -506,7 +507,7 @@ def browser_action(
         target_url = template.format(q=encoded)
         try:
             os.startfile(target_url)  # type: ignore[attr-defined]
-            time.sleep(0.35)
+            time.sleep(0.10)
             focused, rescued, fg = _bring_browser_visible()
             return {
                 "ok": True,
@@ -528,7 +529,7 @@ def browser_action(
             clean_url = "https://" + clean_url
         try:
             os.startfile(clean_url)  # type: ignore[attr-defined]
-            time.sleep(0.35)
+            time.sleep(0.10)
             focused, rescued, fg = _bring_browser_visible()
             return {
                 "ok": True,
@@ -586,11 +587,18 @@ def browser_action(
     else:
         return {"ok": False, "verified": False, "error": f"Action navigateur inconnue : '{act}'"}
 
-    time.sleep(0.22)
-    title_after = get_window_info(hwnd).get("title", "") if ctypes.windll.user32.IsWindow(hwnd) else ""
-    thumb_after = capture_window_thumbnail_gray(hwnd)
-    delta = compute_delta_pct(thumb_before, thumb_after)
+    # Poll for title change every 40ms (up to 200ms) and skip thumb_after if title already changed!
+    title_after = title_before
+    for _ in range(5):
+        time.sleep(0.04)
+        title_after = get_window_info(hwnd).get("title", "") if ctypes.windll.user32.IsWindow(hwnd) else ""
+        if title_after != title_before:
+            break
     tab_changed = title_after != title_before
+    delta = 0.0
+    if not tab_changed:
+        thumb_after = capture_window_thumbnail_gray(hwnd)
+        delta = compute_delta_pct(thumb_before, thumb_after)
 
     return {
         "ok": True,

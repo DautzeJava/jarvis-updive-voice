@@ -70,8 +70,8 @@ def play_chime_async(kind: str, enabled: bool = True) -> None:
     def _beep() -> None:
         try:
             if kind == "wake":
-                winsound.Beep(740, 55)
-                winsound.Beep(980, 70)
+                winsound.Beep(740, 40)
+                winsound.Beep(980, 50)
             elif kind == "sleep":
                 winsound.Beep(740, 55)
                 winsound.Beep(480, 80)
@@ -328,12 +328,12 @@ class JarvisLiveAssistant:
                 chunk = bytes(self._out_buf) + bytes(needed - len(self._out_buf))
                 self._out_buf.clear()
                 self._is_speaking = True
-                self._extend_mic_mute(0.35)
+                self._extend_mic_mute(0.18)
             else:
                 if self._is_speaking:
                     self._is_speaking = False
                     self._speaker_rms = 0.0
-                    self._extend_mic_mute(0.35)
+                    self._extend_mic_mute(0.18)
 
         if chunk is not None:
             raw = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
@@ -374,29 +374,21 @@ class JarvisLiveAssistant:
                 f"{standby_rule}"
             )
         vision_note = (
-            f"Écran {primary['width']}x{primary['height']} (flux vidéo actif)."
+            f"Écran {primary['width']}x{primary['height']} (vidéo basse résolution active)."
             if self.enable_screen
             else (
-                f"Écran {primary['width']}x{primary['height']} (flux vidéo continu DÉSACTIVÉ pour économiser les tokens : "
-                "appelle deep_think_and_research(..., include_screen=True) dès que tu as besoin de voir l'écran)."
+                f"Écran {primary['width']}x{primary['height']} (flux vidéo coupé : utilise find_screen_text pour lire l'écran en 0 token vidéo, "
+                "ou deep_think_and_research(include_screen=True) pour images/graphiques)."
             )
         )
         return (
             f"Tu es Jarvis, assistant vocal Windows calme, posé, concis et 100% honnête ({engine_label}). {vision_note}\n"
             "STYLE : ton posé, sobre, 1 phrase courte (12-18 mots max) sauf demande détaillée.\n"
-            "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir appelée et reçu ok=true. "
+            "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir exécutée et reçu ok=true. "
             "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name). "
             "Si ok=false, ambiguous=true ou verified=false, dis-le sobrement.\n"
-            "ROUTAGE NATIF : "
-            "web sourcé->perplexity_search | extraire page->firecrawl_scrape | web auto->playwright_automate | "
-            "réflexion/écran->deep_think_and_research | contexte fenêtres/onglets->get_workspace_context | "
-            "lire PDF->read_pdf_page | boutons/champs->click_ui_element/type_into_field/list_ui_controls | "
-            "son->audio_control | luminosité->brightness_control | médias->media_control | état->system_status | "
-            "fichiers/PDF->open_file_or_folder/search_files/list_directory/get_recent_files | apps->launch_app | "
-            "nav PDF->document_action | scroll->scroll_active_window | navigateur->browser_action | "
-            "fenêtres/hors-écran->window_action(bring_to_primary/focus)/list_windows | "
-            "presse-papiers->clipboard_action | minuteur->timer_alarm | capture/verrou->quick_pc_action | "
-            "dernier recours->mouse_action/keyboard_action.\n"
+            "RÈGLES CLÉS : préfère list_ui_controls(@eN)+click_ui_element(ref/name) ou click_screen_text (OCR local 0 token) avant mouse_action ; "
+            "jamais keyboard_action pour volume/médias/scroll/onglets/PDF ; perplexity_search pour le web ; deep_think_and_research pour réflexion/analyse.\n"
             f"{confirm_rule}\n"
             f"{standby_rule}"
         )
@@ -419,7 +411,7 @@ class JarvisLiveAssistant:
         self.desktop.clear_stop()
 
         # Instant acoustic feedback (<20ms) + non-blocking background overlay launch!
-        self._extend_mic_mute(0.20)
+        self._extend_mic_mute(0.11)
         play_chime_async("wake", enabled=self.enable_chimes)
         threading.Thread(
             target=lambda: (
@@ -438,22 +430,28 @@ class JarvisLiveAssistant:
             self._live_audio_queue = live_queue
             self._in_live_mode = True
 
-        system_prompt = await asyncio.to_thread(self._build_system_instruction)
-        if self.enable_pc_control:
-            decls = self.desktop.registry.build_declarations(include_standby=not self.always_live)
-        else:
-            decls = (
-                [
-                    types.FunctionDeclaration(
-                        name="enter_standby",
-                        behavior=types.Behavior.BLOCKING,
-                        description="Return Jarvis to wake-word standby mode when the user says goodbye or pause.",
-                        parameters={"type": "OBJECT", "properties": {}},
-                    )
-                ]
-                if not self.always_live
-                else []
-            )
+        # Pre-cache static system_prompt and tool declarations across wake cycles (saves thread hop + screen probe!)
+        if not hasattr(self, "_cached_system_prompt"):
+            self._cached_system_prompt = await asyncio.to_thread(self._build_system_instruction)
+        system_prompt = self._cached_system_prompt
+
+        if not hasattr(self, "_cached_decls"):
+            if self.enable_pc_control:
+                self._cached_decls = self.desktop.registry.build_declarations(include_standby=not self.always_live)
+            else:
+                self._cached_decls = (
+                    [
+                        types.FunctionDeclaration(
+                            name="enter_standby",
+                            behavior=types.Behavior.BLOCKING,
+                            description="Return to wake-word standby on goodbye or pause.",
+                            parameters={"type": "OBJECT", "properties": {}},
+                        )
+                    ]
+                    if not self.always_live
+                    else []
+                )
+        decls = self._cached_decls
 
         try:
             first_attempt = True
@@ -468,14 +466,27 @@ class JarvisLiveAssistant:
                     ),
                     "input_audio_transcription": types.AudioTranscriptionConfig(),
                     "output_audio_transcription": types.AudioTranscriptionConfig(),
+                    # Fast server-side end-of-speech VAD (-250 to -500ms EVERY turn!)
+                    "realtime_input_config": types.RealtimeInputConfig(
+                        automatic_activity_detection=types.AutomaticActivityDetection(
+                            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                            end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                            prefix_padding_ms=100,
+                            silence_duration_ms=350,
+                        )
+                    ),
+                    # Aggressive sliding window compression (keeps multi-turn sessions well below 65k Free Tier TPM!)
                     "context_window_compression": types.ContextWindowCompressionConfig(
-                        sliding_window=types.SlidingWindow()
+                        trigger_tokens=12_000,
+                        sliding_window=types.SlidingWindow(target_tokens=5_500),
                     ),
                     "session_resumption": types.SessionResumptionConfig(
                         handle=self._resumption_handle
                     ),
                     "system_instruction": types.Content(parts=[types.Part(text=system_prompt)]),
                 }
+                if self.enable_screen:
+                    config_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_LOW
                 if decls:
                     config_kwargs["tools"] = [types.Tool(function_declarations=decls)]
                 config = types.LiveConnectConfig(**config_kwargs)
@@ -539,8 +550,12 @@ class JarvisLiveAssistant:
             if self._standby_requested.is_set():
                 self._resumption_handle = None
             play_chime_async("sleep", enabled=self.enable_chimes)
-            await asyncio.to_thread(self.desktop.set_overlay_status, "Jarvis • Veille", False)
-            # 3. Guarantee full cooldown window AFTER chime + overlay IPC complete!
+            threading.Thread(
+                target=self.desktop.set_overlay_status,
+                args=("Jarvis • Veille", False),
+                daemon=True,
+            ).start()
+            # 3. Guarantee full cooldown window AFTER chime completes!
             self._extend_mic_mute(max(1.2, self.post_standby_cooldown * 0.7))
             print(f"=== RETOUR EN VEILLE (cooldown {self.post_standby_cooldown:.1f}s) ===\n", flush=True)
 
@@ -569,14 +584,14 @@ class JarvisLiveAssistant:
                 cur_thumb = None
                 if self.smart_screen_tokens:
                     cur_thumb = await asyncio.to_thread(capture_window_thumbnail_gray, None)
-                    if last_thumb is not None and (now - last_sent_at) < 15.0:
+                    if last_thumb is not None and (now - last_sent_at) < 45.0:
                         delta = compute_delta_pct(last_thumb, cur_thumb)
-                        if 0.0 <= delta < 0.8:
+                        if 0.0 <= delta < 1.5:
                             should_send = False
 
                 if should_send:
                     jpeg_bytes, _meta = await asyncio.to_thread(
-                        self.desktop.capture_screen_jpeg, 1, 1024, 55
+                        self.desktop.capture_screen_jpeg, 1, 768, 50
                     )
                     await session.send_realtime_input(
                         video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
@@ -667,11 +682,11 @@ class JarvisLiveAssistant:
                         )
                     )
 
-                if needs_post_frame:
-                    await self._send_fresh_screen_frame(session)
-
                 if responses:
                     await session.send_tool_response(function_responses=responses)
+
+                if needs_post_frame and self.enable_screen:
+                    asyncio.create_task(self._send_fresh_screen_frame(session))
 
         while not self._shutdown_event.is_set() and not self._standby_requested.is_set():
             async for response in session.receive():
@@ -717,7 +732,6 @@ class JarvisLiveAssistant:
                             turn_output_text.clear()
                             turn_user_text.clear()
                         turn_user_text.append(in_tx.text)
-                        guard.record_user_text("".join(turn_user_text))
                         _print_stream("Toi", in_tx.text)
 
                     out_tx = getattr(content, "output_transcription", None)
@@ -872,25 +886,31 @@ class JarvisLiveAssistant:
                 samplerate=OUTPUT_SAMPLE_RATE,
                 channels=CHANNELS,
                 dtype="int16",
-                blocksize=1200,
+                blocksize=480,
                 device=self.speaker_index,
                 callback=self._speaker_callback,
             ),
         ):
+            live_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(live_loop)
             try:
                 if self.always_live or start_active:
-                    asyncio.run(self._run_live_session())
+                    live_loop.run_until_complete(self._run_live_session())
 
                 while not self._shutdown_event.is_set():
                     if self.always_live:
-                        asyncio.run(self._run_live_session())
+                        live_loop.run_until_complete(self._run_live_session())
                     elif self._wait_for_wake_word():
-                        asyncio.run(self._run_live_session())
+                        live_loop.run_until_complete(self._run_live_session())
             except KeyboardInterrupt:
                 print("\n[Exit] Arrêt de Jarvis.", flush=True)
             finally:
                 self._shutdown_event.set()
                 self._flush_speaker()
+                try:
+                    live_loop.close()
+                except Exception:
+                    pass
                 try:
                     import keyboard
 

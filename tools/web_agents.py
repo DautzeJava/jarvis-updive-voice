@@ -29,19 +29,24 @@ from config_manager import load_config
 from tools.reasoning import deep_think_and_research
 
 
+_SECRET_CACHE: dict[str, tuple[float, str]] = {}
+
+
 def _resolve_secret(env_name: str, config_key: str) -> str:
-    """Resolve an API key from process env, Windows User/Machine env, or Jarvis config.json."""
-    val = (os.environ.get(env_name) or "").strip()
-    if val:
-        return val
-    try:
-        cfg = load_config()
-        cval = (cfg.get(config_key) or "").strip()
-        if cval:
-            return cval
-    except Exception:
-        pass
-    if os.name == "nt":
+    """Resolve an API key (cached 30s) from process env, Jarvis config.json, or Windows Registry."""
+    now = time.monotonic()
+    hit = _SECRET_CACHE.get(env_name)
+    if hit is not None and (now - hit[0]) < 30.0:
+        return hit[1]
+
+    found = (os.environ.get(env_name) or "").strip()
+    if not found:
+        try:
+            cfg = load_config()
+            found = (cfg.get(config_key) or "").strip()
+        except Exception:
+            pass
+    if not found and os.name == "nt":
         try:
             import winreg
 
@@ -53,12 +58,14 @@ def _resolve_secret(env_name: str, config_key: str) -> str:
                     with winreg.OpenKey(root, sub) as k:
                         rval, _ = winreg.QueryValueEx(k, env_name)
                         if rval and str(rval).strip():
-                            return str(rval).strip()
+                            found = str(rval).strip()
+                            break
                 except OSError:
                     continue
         except Exception:
             pass
-    return ""
+    _SECRET_CACHE[env_name] = (now, found)
+    return found
 
 
 def _html_to_clean_markdown(html: str, max_chars: int = 4500) -> tuple[str, str, list[dict[str, str]]]:
@@ -159,12 +166,7 @@ def perplexity_search(
             if fb.get("ok"):
                 fb["backend"] = "duckduckgo_gemini_fallback"
                 fb["web_grounded"] = True
-                fb["citations"] = citations
-                fb["perplexity_key_configured"] = False
-                fb["note"] = (
-                    "PERPLEXITY_API_KEY non configurée : recherche web temps réel DuckDuckGo + synthèse Gemini. "
-                    "Ajoute ta clé dans Paramètres Jarvis pour utiliser l'API Perplexity Sonar."
-                )
+                fb["citations"] = citations[:4]
                 return fb
             return {
                 "ok": True,
@@ -297,14 +299,14 @@ class PlaywrightWorker:
                 page = context.new_page()
             return page
 
-        def _page_snapshot(p: Any, max_chars: int = 3200) -> dict[str, Any]:
+        def _page_snapshot(p: Any, max_chars: int = 1500) -> dict[str, Any]:
             html = p.content()
             title, text, links = _html_to_clean_markdown(html, max_chars=max_chars)
             return {
                 "url": p.url,
                 "title": title or p.title(),
                 "text": text,
-                "links": links[:10],
+                "links": links[:5],
             }
 
         while True:
@@ -338,9 +340,9 @@ class PlaywrightWorker:
                         url = "https://" + url
                     p = _ensure_page(headless=headless)
                     p.goto(url, wait_until="domcontentloaded", timeout=20000)
-                    wait_s = max(0.2, min(float(args.get("wait_seconds", 0.8)), 5.0))
+                    wait_s = max(0.15, min(float(args.get("wait_seconds", 0.3)), 4.0))
                     time.sleep(wait_s)
-                    snap = _page_snapshot(p, max_chars=int(args.get("max_chars", 3200)))
+                    snap = _page_snapshot(p, max_chars=int(args.get("max_chars", 1500)))
                     reply_q.put({"ok": True, "verified": True, "action": "goto", **snap})
                     continue
 
@@ -355,7 +357,7 @@ class PlaywrightWorker:
                     continue
 
                 if act == "read_page":
-                    snap = _page_snapshot(page, max_chars=int(args.get("max_chars", 4200)))
+                    snap = _page_snapshot(page, max_chars=int(args.get("max_chars", 1600)))
                     reply_q.put({"ok": True, "verified": True, "action": "read_page", **snap})
                 elif act == "click":
                     target = str(args.get("selector_or_text") or "").strip()
@@ -379,8 +381,8 @@ class PlaywrightWorker:
                     if not clicked_by:
                         reply_q.put({"ok": False, "verified": False, "error": f"Élément web '{target}' introuvable sur {page.url}."})
                         continue
-                    time.sleep(0.5)
-                    snap = _page_snapshot(page, max_chars=2200)
+                    time.sleep(0.25)
+                    snap = _page_snapshot(page, max_chars=1000)
                     reply_q.put({"ok": True, "verified": True, "action": "click", "method": clicked_by, **snap})
                 elif act == "fill":
                     target = str(args.get("selector_or_text") or "").strip()
@@ -477,7 +479,7 @@ def playwright_automate(
 def firecrawl_scrape(
     url_or_query: str,
     mode: str = "scrape",
-    max_chars: int = 4500,
+    max_chars: int = 1600,
 ) -> dict[str, Any]:
     """Extract clean Markdown from any URL (or search/map a site) via Firecrawl API or local Playwright fallback."""
     target = (url_or_query or "").strip()

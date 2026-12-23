@@ -17,13 +17,16 @@ from google.genai import types
 
 from config_manager import load_config, save_config
 from file_navigator import _path_is_under
+from tools import agent_desktop_client as ad_client
 from tools.browser_window import list_browser_tabs
 from tools.document_control import DocumentController, _resolve_default_pdf_viewer
 from tools.guardrails import TurnActionGuard
 from tools.productivity import clipboard_action, timer_alarm
 from tools.reasoning import deep_think_and_research, get_workspace_context
+from tools.registry import _compact_result
+from tools.screen_ocr import find_screen_text, is_ocr_available
 from tools.system_control import audio_control, brightness_control, system_status
-from tools.ui_control import list_ui_controls
+from tools.ui_control import _REF_CACHE, CachedRef, list_ui_controls
 from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate
 from tools.win32_input import INPUT, enumerate_windows
 from updive_bridge import UpDiveDesktopBridge
@@ -62,11 +65,29 @@ def test_registry_and_blocking_schemas() -> None:
     names = [d.name for d in decls]
     assert len(names) == len(set(names)), "Duplicate tool names!"
     assert "click_ui_element" in names and "type_into_field" in names and "list_ui_controls" in names
+    assert "find_screen_text" in names and "click_screen_text" in names
     assert "clipboard_action" in names and "timer_alarm" in names and "quick_pc_action" in names
     assert "deep_think_and_research" in names and "get_workspace_context" in names and "read_pdf_page" in names
     assert "perplexity_search" in names and "firecrawl_scrape" in names and "playwright_automate" in names
     for d in decls:
         assert d.behavior == types.Behavior.BLOCKING, f"{d.name} is NOT BLOCKING!"
+
+    click_spec = bridge.registry.get_spec("click_ui_element")
+    assert click_spec is not None and "ref" in click_spec.parameters["properties"]
+    # Verify central output compactor enforces token budget (<= 1850 chars)
+    bloated = {
+        "ok": True,
+        "verified": True,
+        "tool": "dummy",
+        "domain": "test",
+        "elapsed_ms": 12.3,
+        "markdown": "A" * 5000,
+        "items": [{"name": f"item_{i}", "path": str(Path.home() / "Desktop" / f"f{i}.pdf")} for i in range(40)],
+    }
+    compacted = _compact_result(bloated)
+    assert "tool" not in compacted and "domain" not in compacted and "elapsed_ms" not in compacted
+    assert len(compacted["markdown"]) <= 1502
+    assert compacted["items"][0]["path"].startswith("~")
 
     mouse_spec = bridge.registry.get_spec("mouse_action")
     assert mouse_spec is not None and "scroll" not in mouse_spec.parameters["properties"]["action"]["enum"]
@@ -136,6 +157,22 @@ def test_semantic_uia_and_productivity() -> None:
     ui_res = list_ui_controls(limit=15)
     assert ui_res["ok"] and ui_res["verified"], f"list_ui_controls failed: {ui_res}"
 
+    # Verify agent-desktop Rust binary + WinRT OCR engine + _RefCache
+    ad_ok = ad_client.is_available()
+    assert ad_ok, "Expected agent-desktop.exe installed in %LOCALAPPDATA%\\Jarvis\\bin!"
+    ad_wins = ad_client.list_windows_cached(force_refresh=True)
+    assert isinstance(ad_wins, list) and len(ad_wins) > 0, "agent-desktop list-windows returned empty!"
+
+    assert is_ocr_available(), "Expected native Windows 11 WinRT OCR engine!"
+    ocr_res = find_screen_text(region="active_window", limit=15)
+    assert ocr_res["ok"] and ocr_res["verified"] and ocr_res["count"] > 0, f"WinRT OCR failed: {ocr_res}"
+
+    _REF_CACHE.store_snapshot(
+        12345,
+        [CachedRef("@e1", "@s1:e1", "agent_desktop", 12345, "w-12345", "TestBtn", "button", (10, 20), 9999999999.0)],
+    )
+    assert _REF_CACHE.resolve("@e1") is not None and _REF_CACHE.resolve("e1") is not None
+
     cb = clipboard_action("get")
     assert cb["ok"]
 
@@ -146,8 +183,9 @@ def test_semantic_uia_and_productivity() -> None:
     t_can = timer_alarm("cancel", label="test_jarvis_timer")
     assert t_can["ok"]
     print(
-        f"[PASS] COM IUIAutomation6 list_ui_controls ({ui_res['count']} controls in {ui_res['elapsed_ms']}ms "
-        f"on '{ui_res['window'][:35]}') + Clipboard & Timer verified."
+        f"[PASS] 3-Tier UI ({ui_res.get('backend')} {ui_res['count']} controls in {ui_res['elapsed_ms']}ms | "
+        f"agent-desktop {len(ad_wins)} wins | WinRT OCR {ocr_res['count']} lines in {ocr_res['elapsed_ms']}ms) "
+        f"+ Clipboard & Timer verified."
     )
 
 
@@ -224,8 +262,17 @@ async def test_gemini_live_full_config() -> None:
         ),
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                prefix_padding_ms=100,
+                silence_duration_ms=350,
+            )
+        ),
         context_window_compression=types.ContextWindowCompressionConfig(
-            sliding_window=types.SlidingWindow()
+            trigger_tokens=12_000,
+            sliding_window=types.SlidingWindow(target_tokens=5_500),
         ),
         session_resumption=types.SessionResumptionConfig(handle=None),
         tools=[types.Tool(function_declarations=decls)],

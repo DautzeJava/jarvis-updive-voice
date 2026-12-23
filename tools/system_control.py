@@ -254,7 +254,6 @@ def brightness_control(
     act = (action or "get").strip().lower()
     try:
         with _com_scope():
-            monitors = sbc.list_monitors()
             kwargs: dict[str, Any] = {}
             if display is not None:
                 kwargs["display"] = display
@@ -266,7 +265,6 @@ def brightness_control(
                 return {
                     "ok": True,
                     "verified": before_val >= 0,
-                    "monitors": monitors,
                     "brightness_percent": before_val,
                 }
 
@@ -296,7 +294,6 @@ def brightness_control(
             return {
                 "ok": True,
                 "verified": verified,
-                "monitors": monitors,
                 "brightness_before": before_val,
                 "brightness_after": after_val,
                 "brightness_percent": after_val,
@@ -357,18 +354,23 @@ def system_status(info: str = "overview") -> dict[str, Any]:
             out["battery"] = "desktop_or_unavailable"
 
     if mode in ("audio_and_brightness", "overview"):
-        aud = audio_control("get")
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_aud = pool.submit(audio_control, "get")
+            f_bri = pool.submit(brightness_control, "get")
+            aud = f_aud.result()
+            bri = f_bri.result()
         if aud.get("ok"):
             out["volume_percent"] = aud.get("volume_percent")
             out["muted"] = aud.get("muted")
-        bri = brightness_control("get")
         if bri.get("ok"):
             out["brightness_percent"] = bri.get("brightness_percent")
 
     if mode == "clipboard_text":
         try:
             clip = pyperclip.paste() or ""
-            out["clipboard_text"] = clip[:1500]
+            out["clipboard_text"] = clip[:1000]
             out["clipboard_length"] = len(clip)
         except Exception as exc:
             out["ok"] = False

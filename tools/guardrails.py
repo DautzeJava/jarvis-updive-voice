@@ -102,7 +102,7 @@ DOMAIN_TOOL_HINTS: dict[str, str] = {
     "document": "document_action ou open_file_or_folder(page=N)",
     "scroll": "scroll_active_window",
     "browser": "browser_action",
-    "ui_control": "click_ui_element ou type_into_field",
+    "ui_control": "click_ui_element, type_into_field ou click_screen_text",
     "productivity": "clipboard_action, timer_alarm ou quick_pc_action",
     "generic_action": "l'outil PC correspondant (open_file_or_folder, launch_app, click_ui_element, window_action, etc.)",
 }

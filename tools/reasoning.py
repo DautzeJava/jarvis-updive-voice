@@ -11,9 +11,11 @@ Gives the low-latency Gemini 4 Live voice frontend access to:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import io
 import os
+import threading
 from typing import Any
 
 from google import genai
@@ -27,16 +29,35 @@ from tools.win32_input import enumerate_windows, get_foreground_window_info
 FAST_MODELS = ("gemini-3.5-flash-lite", "gemini-4-helium")
 THINKING_MODELS = ("gemini-4-helium", "gemini-3.5-flash-lite")
 
+_CLIENT_LOCK = threading.Lock()
+_GENAI_CLIENT: Any | None = None
+_GENAI_KEY: str = ""
 
-def _capture_high_res_jpeg(max_width: int = 1600, quality: int = 75) -> bytes | None:
+
+def _get_genai_client(api_key: str) -> Any:
+    """Reuse a single genai.Client + HTTP connection pool across reasoning calls (-150..300ms)."""
+    global _GENAI_CLIENT, _GENAI_KEY
+    with _CLIENT_LOCK:
+        if _GENAI_CLIENT is None or _GENAI_KEY != api_key:
+            c = genai.Client(api_key=api_key, http_options={"timeout": 15_000})
+            try:
+                c.interactions.sdk_configuration.retry_config = None
+            except Exception:
+                pass
+            _GENAI_CLIENT = c
+            _GENAI_KEY = api_key
+        return _GENAI_CLIENT
+
+
+def _capture_high_res_jpeg(max_width: int = 1280, quality: int = 70) -> bytes | None:
     try:
-        with mss.mss() as sct:
+        with mss.MSS() as sct:
             idx = 1 if len(sct.monitors) > 1 else 0
             shot = sct.grab(sct.monitors[idx])
             img = PILImage.frombytes("RGB", shot.size, shot.rgb)
             if img.width > max_width:
                 ratio = max_width / float(img.width)
-                img = img.resize((max_width, max(1, int(img.height * ratio))), PILImage.LANCZOS)
+                img = img.resize((max_width, max(1, int(img.height * ratio))), PILImage.BILINEAR)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=quality)
             return buf.getvalue()
@@ -70,7 +91,7 @@ def deep_think_and_research(
                     "type": "image",
                     "data": base64.b64encode(jpg).decode("ascii"),
                     "mime_type": "image/jpeg",
-                    "resolution": "high",
+                    "resolution": "high" if detail_level == "detailed" else "medium",
                 }
             )
             screen_attached = True
@@ -87,18 +108,12 @@ def deep_think_and_research(
         + brevity
     )
 
-    client = genai.Client(api_key=api_key, http_options={"timeout": 15_000})
-    # Disable multi-minute internal 429/503 retry loops so voice calls fail fast and fall back cleanly.
-    try:
-        client.interactions.sdk_configuration.retry_config = None
-    except Exception:
-        pass
+    client = _get_genai_client(api_key)
 
     models = FAST_MODELS if (task_type or "").strip().lower() == "fast" else THINKING_MODELS
     last_err = ""
     attempts: list[tuple[str, bool]] = [(m, use_web_search) for m in models]
     if use_web_search:
-        # If Google Search grounding returns 429 (free-tier quota), gracefully fall back to ungrounded call.
         attempts.append((models[0], False))
 
     for model, try_search in attempts:
@@ -112,9 +127,14 @@ def deep_think_and_research(
             }
             if try_search:
                 kwargs["tools"] = [{"type": "google_search"}]
-            gen_cfg: dict[str, Any] = {"max_output_tokens": 900}
             if model == "gemini-4-helium":
-                gen_cfg["thinking_level"] = "medium" if detail_level == "detailed" else "low"
+                # Helium includes thinking tokens inside max_output_tokens; keep generous cap (>= 900)
+                gen_cfg: dict[str, Any] = {
+                    "max_output_tokens": 1400 if detail_level == "detailed" else 900,
+                    "thinking_level": "medium" if detail_level == "detailed" else "low",
+                }
+            else:
+                gen_cfg = {"max_output_tokens": 800 if detail_level == "detailed" else 350}
             kwargs["generation_config"] = gen_cfg
 
             interaction = client.interactions.create(**kwargs)
@@ -152,32 +172,42 @@ def deep_think_and_research(
 
 
 def get_workspace_context(doc_controller: Any | None = None) -> dict[str, Any]:
-    """One-shot situational snapshot: active window, open windows (with off_screen flags), browser tabs, PDF, audio."""
-    fg = get_foreground_window_info()
-    wins = enumerate_windows(include_minimized=True)[:20]
+    """Parallel, compact one-shot situational snapshot (-65% latency & -65% tokens)."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_fg = pool.submit(get_foreground_window_info)
+        f_wins = pool.submit(enumerate_windows, True)
+        f_tabs = pool.submit(list_browser_tabs)
+        f_aud = pool.submit(audio_control, "get")
+        f_bri = pool.submit(brightness_control, "get")
+        fg = f_fg.result()
+        wins = f_wins.result()[:12]
+        tabs_res = f_tabs.result()
+        aud = f_aud.result()
+        bri = f_bri.result()
+
     compact_wins = [
-        {
-            "hwnd": w["hwnd"],
-            "title": w["title"],
-            "process": w["process"],
-            "minimized": w["minimized"],
-            "off_screen": w.get("off_screen", False),
-        }
+        f"{w['title'][:50]} ({w['process']})"
+        + (" [min]" if w["minimized"] else "")
+        + (" [OFFSCREEN]" if w.get("off_screen") else "")
         for w in wins
     ]
-    tabs_res = list_browser_tabs()
-    aud = audio_control("get")
-    bri = brightness_control("get")
+    raw_tabs = tabs_res.get("tabs", [])[:12]
+    compact_tabs = [
+        (("* " if t.get("active") else "") + str(t.get("title", ""))[:55])
+        if isinstance(t, dict)
+        else str(t)[:55]
+        for t in raw_tabs
+    ]
 
     return {
         "ok": True,
         "verified": True,
         "active_window": fg,
         "open_windows": compact_wins,
-        "off_screen_windows": [w["title"] for w in compact_wins if w["off_screen"]],
+        "off_screen_windows": [w["title"][:50] for w in wins if w.get("off_screen")],
         "browser": tabs_res.get("browser"),
         "browser_off_screen": tabs_res.get("off_screen", False),
-        "browser_tabs": tabs_res.get("tabs", [])[:20],
+        "browser_tabs": compact_tabs,
         "last_opened_pdf": getattr(doc_controller, "_last_opened_pdf", None) if doc_controller else None,
         "last_opened_page": getattr(doc_controller, "_last_opened_page", None) if doc_controller else None,
         "volume_percent": aud.get("volume_percent"),

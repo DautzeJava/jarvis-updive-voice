@@ -27,6 +27,7 @@ from tools.system_control import (
     system_status,
 )
 from tools.ui_control import click_ui_element, list_ui_controls, type_into_field
+from tools.screen_ocr import click_screen_text, find_screen_text
 from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate
 from tools.win32_input import (
     capture_window_thumbnail_gray,
@@ -71,6 +72,86 @@ def _clean_kwargs(args: dict[str, Any], schema_params: dict[str, Any]) -> dict[s
     return {k: v for k, v in args.items() if k in allowed and v is not None}
 
 
+_HOME_PREFIX = str(Path.home())
+_DROP_RESULT_KEYS = frozenset({
+    "tool",
+    "domain",
+    "elapsed_ms",
+    "perplexity_key_configured",
+    "monitors",
+    "device",
+    "sources",
+})
+_LONG_TEXT_LIMITS = {
+    "markdown": 1500,
+    "text": 1600,
+    "answer": 1400,
+    "clipboard_text": 1000,
+    "copied_text": 1000,
+}
+
+
+def _shorten_home(val: Any) -> Any:
+    if isinstance(val, str) and _HOME_PREFIX and val.startswith(_HOME_PREFIX):
+        return "~" + val[len(_HOME_PREFIX):]
+    return val
+
+
+def _compact_result(raw: dict[str, Any], max_json_chars: int = 1800) -> dict[str, Any]:
+    """Strip noise and cap verbose tool JSON outputs to <= ~450 tokens while keeping all ground-truth fields."""
+    import json
+
+    out: dict[str, Any] = {}
+    is_ambiguous = bool(raw.get("ambiguous"))
+    for k, v in raw.items():
+        if k in _DROP_RESULT_KEYS:
+            continue
+        if v is None or v == [] or v == "":
+            continue
+        if k == "score" and not is_ambiguous:
+            continue
+        if k == "active_window" and isinstance(v, dict):
+            t = str(v.get("title") or "")[:55]
+            p = str(v.get("process") or "")
+            out[k] = f"{t} ({p})" if p else t
+            continue
+        if k in _LONG_TEXT_LIMITS and isinstance(v, str):
+            lim = _LONG_TEXT_LIMITS[k]
+            out[k] = v[:lim] + ("…" if len(v) > lim else "")
+            continue
+        if isinstance(v, str):
+            out[k] = _shorten_home(v)
+        elif isinstance(v, list):
+            capped = []
+            for item in v[:20]:
+                if isinstance(item, dict):
+                    clean_item = {
+                        ik: _shorten_home(iv)
+                        for ik, iv in item.items()
+                        if iv is not None and iv != "" and ik not in ("score", "modified", "rect")
+                    }
+                    capped.append(clean_item)
+                else:
+                    capped.append(_shorten_home(item))
+            out[k] = capped
+        else:
+            out[k] = v
+
+    # Progressive list tail trimming if serialized payload still exceeds token budget
+    try:
+        encoded = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) > max_json_chars:
+            for list_key in ("controls", "windows", "open_windows", "browser_tabs", "results", "items", "lines", "matches", "links", "citations"):
+                val = out.get(list_key)
+                if isinstance(val, list) and len(val) > 5:
+                    while len(val) > 5 and len(json.dumps(out, ensure_ascii=False, separators=(",", ":"))) > max_json_chars:
+                        val.pop()
+                    out["truncated"] = True
+    except Exception:
+        pass
+    return out
+
+
 class ToolRegistry:
     """Central registry for all Jarvis native PC & UpDive tools."""
 
@@ -89,16 +170,16 @@ class ToolRegistry:
         return self._specs.get(name)
 
     def build_declarations(self, include_standby: bool = True) -> list[types.FunctionDeclaration]:
-        decls = [spec.to_declaration() for spec in self._specs.values()]
+        hidden = {"list_windows", "get_screen_info", "wait"}
+        if not getattr(self.bridge, "enable_overlay", False):
+            hidden.add("overlay_annotation")
+        decls = [spec.to_declaration() for name, spec in self._specs.items() if name not in hidden]
         if include_standby:
             decls.append(
                 types.FunctionDeclaration(
                     name="enter_standby",
                     behavior=types.Behavior.BLOCKING,
-                    description=(
-                        "Return Jarvis to low-power wake-word standby mode when the user says goodbye, "
-                        "pause, or asks to go back to sleep."
-                    ),
+                    description="Return to wake-word standby on goodbye/pause/sleep.",
                     parameters={"type": "OBJECT", "properties": {}},
                 )
             )
@@ -142,15 +223,11 @@ class ToolRegistry:
                 result = {"ok": True, "value": result}
             result.setdefault("ok", "error" not in result)
             result.setdefault("verified", bool(result.get("ok")))
-            result["tool"] = name
-            result["domain"] = spec.domain
-            return result
+            return _compact_result(result)
         except Exception as exc:
             return {
                 "ok": False,
                 "verified": False,
-                "tool": name,
-                "domain": spec.domain,
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
@@ -175,16 +252,7 @@ class ToolRegistry:
         matched_meta: dict[str, Any] = {}
 
         if target_path is None:
-            # Auto-refresh once if index returns 0 hits
-            search = self.bridge.navigator.search_files(
-                query=query_or_path, file_type=file_type, folder=folder, limit=5
-            )
-            if search.get("ok") and not search.get("results"):
-                self.bridge.navigator.rebuild_index()
-                search = self.bridge.navigator.search_files(
-                    query=query_or_path, file_type=file_type, folder=folder, limit=5
-                )
-
+            # Fast-path for non-PDF opens: avoid running search_files() twice!
             if not wants_pdf_nav:
                 before_fg = get_foreground_window_info()
                 res = self.bridge.navigator.open_file_or_folder(
@@ -194,6 +262,16 @@ class ToolRegistry:
                     reveal_in_explorer=reveal,
                 )
                 return self.bridge._verify_launch_or_open(before_fg, res)
+
+            # Auto-refresh once if index returns 0 hits
+            search = self.bridge.navigator.search_files(
+                query=query_or_path, file_type=file_type, folder=folder, limit=5
+            )
+            if search.get("ok") and not search.get("results"):
+                self.bridge.navigator.rebuild_index()
+                search = self.bridge.navigator.search_files(
+                    query=query_or_path, file_type=file_type, folder=folder, limit=5
+                )
 
             if not search.get("ok"):
                 return search
@@ -291,15 +369,18 @@ class ToolRegistry:
             result["verified"] = False
             result["active_window"] = get_foreground_window_info()
             return result
-        time.sleep(0.16)
+        time.sleep(0.08)
         after_fg = get_foreground_window_info()
-        after_thumb = capture_window_thumbnail_gray(after_fg.get("hwnd") or None)
-        delta = compute_delta_pct(before_thumb, after_thumb)
         win_changed = (
             after_fg.get("hwnd") != before_fg.get("hwnd")
             or after_fg.get("title") != before_fg.get("title")
         )
-        visual_changed = delta >= 0.15
+        delta = 0.0
+        visual_changed = False
+        if not win_changed:
+            after_thumb = capture_window_thumbnail_gray(after_fg.get("hwnd") or None)
+            delta = compute_delta_pct(before_thumb, after_thumb)
+            visual_changed = delta >= 0.15
         result["active_window"] = after_fg
         result["window_changed"] = win_changed
         result["window_delta_pct"] = delta
@@ -653,14 +734,16 @@ class ToolRegistry:
                 name="window_action",
                 domain="window",
                 mutating=True,
+                read_only_actions=frozenset({"list"}),
                 needs_post_frame=True,
-                description="Win32 window control with off-screen rescue (focus, bring_to_primary, snap, minimize/maximize/close).",
+                description="Win32 windows: list, focus, bring_to_primary (off-screen rescue), snap, minimize/maximize/close.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {
                             "type": "STRING",
                             "enum": [
+                                "list",
                                 "focus",
                                 "bring_to_primary",
                                 "minimize",
@@ -679,7 +762,24 @@ class ToolRegistry:
                     },
                     "required": ["action"],
                 },
-                handler=lambda a: window_action(**a),
+                handler=lambda a: (
+                    {
+                        "ok": True,
+                        "verified": True,
+                        "windows": [
+                            {
+                                "hwnd": w["hwnd"],
+                                "title": w["title"][:60],
+                                "process": w["process"],
+                                **({"minimized": True} if w["minimized"] else {}),
+                                **({"off_screen": True} if w.get("off_screen") else {}),
+                            }
+                            for w in enumerate_windows(include_minimized=True)[:20]
+                        ],
+                    }
+                    if str(a.get("action", "")).lower() == "list"
+                    else window_action(**a)
+                ),
             )
         )
 
@@ -805,26 +905,26 @@ class ToolRegistry:
             )
         )
 
-        # --- 5. Semantic UI Automation (Buttons, Tabs, Fields) & Productivity ---
+        # --- 5. Semantic UI Automation (agent-desktop + UIA + WinRT OCR) & Productivity ---
         self.register(
             ToolSpec(
                 name="click_ui_element",
                 domain="ui_control",
                 mutating=True,
                 needs_post_frame=True,
-                description="Click any button, tab, menu, checkbox, or link by NAME via Windows UIA.",
+                description="Click button/tab/menu/link by @eN ref or NAME (agent-desktop -> UIA -> OCR fallback).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "name": {"type": "STRING"},
-                        "control_type": {"type": "STRING", "description": "button, tab, checkbox, link, menuitem, edit"},
+                        "ref": {"type": "STRING", "description": "Short ref from list_ui_controls e.g. @e3"},
+                        "control_type": {"type": "STRING"},
                         "window_title": {"type": "STRING"},
                         "action": {
                             "type": "STRING",
                             "enum": ["invoke", "click", "double_click", "right_click", "focus"],
                         },
                     },
-                    "required": ["name"],
                 },
                 handler=lambda a: click_ui_element(**a, engine=self.bridge.engine),
             )
@@ -836,17 +936,18 @@ class ToolRegistry:
                 domain="ui_control",
                 mutating=True,
                 needs_post_frame=True,
-                description="Type text into a named input box or search bar via Windows UIA.",
+                description="Type text into input/search field by @eN ref or NAME.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "field_name": {"type": "STRING"},
+                        "ref": {"type": "STRING"},
                         "text": {"type": "STRING"},
                         "submit": {"type": "BOOLEAN"},
                         "clear_first": {"type": "BOOLEAN"},
                         "window_title": {"type": "STRING"},
                     },
-                    "required": ["field_name", "text"],
+                    "required": ["text"],
                 },
                 handler=lambda a: type_into_field(**a, engine=self.bridge.engine),
             )
@@ -858,7 +959,7 @@ class ToolRegistry:
                 domain="ui_control",
                 mutating=False,
                 needs_post_frame=False,
-                description="List clickable UI controls (name, type, [x,y]) in the active or named window.",
+                description="List clickable controls with @eN refs (agent-desktop Rust / COM UIA).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -869,6 +970,48 @@ class ToolRegistry:
                     },
                 },
                 handler=lambda a: list_ui_controls(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="find_screen_text",
+                domain="ui_control",
+                mutating=False,
+                needs_post_frame=False,
+                description="Local Windows 11 OCR: read visible screen/window text with 0 video tokens.",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING"},
+                        "window_title": {"type": "STRING"},
+                        "region": {"type": "STRING", "enum": ["active_window", "full"]},
+                        "limit": {"type": "INTEGER"},
+                    },
+                },
+                handler=lambda a: find_screen_text(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="click_screen_text",
+                domain="ui_control",
+                mutating=True,
+                needs_post_frame=True,
+                description="Click any visible text via local WinRT OCR (scanned PDFs, canvas, custom apps, 0 video tokens).",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "text": {"type": "STRING"},
+                        "action": {"type": "STRING", "enum": ["click", "double_click", "right_click"]},
+                        "window_title": {"type": "STRING"},
+                        "region": {"type": "STRING", "enum": ["active_window", "full"]},
+                        "occurrence": {"type": "INTEGER"},
+                    },
+                    "required": ["text"],
+                },
+                handler=lambda a: click_screen_text(**a, engine=self.bridge.engine),
             )
         )
 
