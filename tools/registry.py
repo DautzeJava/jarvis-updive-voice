@@ -690,7 +690,7 @@ class ToolRegistry:
                 domain="reasoning",
                 mutating=False,
                 needs_post_frame=False,
-                description="Deep reasoning + on-demand high-res screen capture + web verification for complex/visual questions.",
+                description="Reasoning/prediction/analysis + on-demand screenshot via gemini-4-helium (or gemini-3.5-flash-lite when task_type='fast').",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -698,6 +698,7 @@ class ToolRegistry:
                         "include_screen": {"type": "BOOLEAN", "description": "Attach high-res screenshot (default true)"},
                         "use_web_search": {"type": "BOOLEAN"},
                         "detail_level": {"type": "STRING", "enum": ["concise", "detailed"]},
+                        "task_type": {"type": "STRING", "enum": ["fast", "reasoning"]},
                     },
                     "required": ["question"],
                 },

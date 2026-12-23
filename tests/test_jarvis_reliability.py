@@ -183,12 +183,28 @@ def test_native_audio_brightness_and_pdf() -> None:
 
     ctx = get_workspace_context(dc)
     assert ctx["ok"] and "open_windows" in ctx and "browser_tabs" in ctx
-    think = deep_think_and_research("Combien font 17 multiplié par 23 ? Réponds uniquement le nombre.", include_screen=False, use_web_search=False)
+    think = deep_think_and_research(
+        "Combien font 17 multiplié par 23 ? Réponds uniquement le nombre.",
+        include_screen=False,
+        use_web_search=False,
+        task_type="reasoning",
+    )
     assert think["ok"] and "391" in think["answer"], f"Unexpected reasoning result: {think}"
+    assert think["model"] == "gemini-4-helium", f"Expected gemini-4-helium for reasoning, got {think['model']}"
+    fast = deep_think_and_research(
+        "Combien font 6 fois 7 ? Réponds uniquement le nombre.",
+        include_screen=False,
+        use_web_search=False,
+        task_type="fast",
+    )
+    assert fast["ok"] and "42" in fast["answer"], f"Unexpected fast result: {fast}"
+    assert fast["model"] == "gemini-3.5-flash-lite", f"Expected gemini-3.5-flash-lite for fast, got {fast['model']}"
     print(
         f"[PASS] Core Audio (orig={orig_vol}%), Brightness ({bri['brightness_percent']}%), "
         f"PDF ({viewer_name}, search={sr['elapsed_ms']}ms, read_page=OK), "
-        f"WorkspaceContext ({len(ctx['browser_tabs'])} browser tabs), DeepThink ({think['model']} -> {think['answer'].strip()})."
+        f"WorkspaceContext ({len(ctx['browser_tabs'])} browser tabs), "
+        f"Fast ({fast['model']} -> {fast['answer'].strip()}), "
+        f"Reasoning ({think['model']} -> {think['answer'].strip()})."
     )
 
 

@@ -148,8 +148,13 @@ def perplexity_search(
                 f"Résultats web en direct (DuckDuckGo) :\n{context_block}\n\n"
                 "Réponds de manière factuelle et concise en te basant sur ces résultats web récents."
             )
+            is_deep = (mode or "").strip().lower() == "deep"
             fb = deep_think_and_research(
-                question=synth_prompt, include_screen=False, use_web_search=False, detail_level="concise"
+                question=synth_prompt,
+                include_screen=False,
+                use_web_search=False,
+                detail_level="detailed" if is_deep else "concise",
+                task_type="reasoning" if is_deep else "fast",
             )
             if fb.get("ok"):
                 fb["backend"] = "duckduckgo_gemini_fallback"
@@ -171,7 +176,9 @@ def perplexity_search(
                 "perplexity_key_configured": False,
             }
 
-        fb = deep_think_and_research(question=q, include_screen=False, use_web_search=True, detail_level="concise")
+        fb = deep_think_and_research(
+            question=q, include_screen=False, use_web_search=True, detail_level="concise", task_type="fast"
+        )
         fb["backend"] = "gemini_fallback"
         fb["perplexity_key_configured"] = False
         return fb
@@ -582,6 +589,8 @@ def firecrawl_scrape(
             "count": len(hits),
             "results": hits,
         }
-    fb = deep_think_and_research(question=target, include_screen=False, use_web_search=False, detail_level="concise")
+    fb = deep_think_and_research(
+        question=target, include_screen=False, use_web_search=False, detail_level="concise", task_type="fast"
+    )
     fb["backend"] = "gemini_fallback"
     return fb

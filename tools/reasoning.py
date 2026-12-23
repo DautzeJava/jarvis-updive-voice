@@ -24,7 +24,8 @@ from tools.browser_window import list_browser_tabs
 from tools.system_control import audio_control, brightness_control
 from tools.win32_input import enumerate_windows, get_foreground_window_info
 
-REASONING_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
+FAST_MODELS = ("gemini-3.5-flash-lite", "gemini-4-helium")
+THINKING_MODELS = ("gemini-4-helium", "gemini-3.5-flash-lite")
 
 
 def _capture_high_res_jpeg(max_width: int = 1600, quality: int = 75) -> bytes | None:
@@ -48,8 +49,9 @@ def deep_think_and_research(
     include_screen: bool = True,
     use_web_search: bool = True,
     detail_level: str = "concise",
+    task_type: str = "reasoning",
 ) -> dict[str, Any]:
-    """Run deep reasoning (gemini-4-hydrogen) with optional high-res screen vision & Google Search grounding."""
+    """Run routed reasoning: gemini-3.5-flash-lite for fast tasks, gemini-4-helium for reasoning/analysis."""
     q = (question or "").strip()
     if not q:
         return {"ok": False, "verified": False, "error": "Question vide."}
@@ -92,11 +94,12 @@ def deep_think_and_research(
     except Exception:
         pass
 
+    models = FAST_MODELS if (task_type or "").strip().lower() == "fast" else THINKING_MODELS
     last_err = ""
-    attempts: list[tuple[str, bool]] = [(m, use_web_search) for m in REASONING_MODELS]
+    attempts: list[tuple[str, bool]] = [(m, use_web_search) for m in models]
     if use_web_search:
-        # If Google Search grounding returns 429 (free-tier quota), gracefully fall back to ungrounded reasoning.
-        attempts.append((REASONING_MODELS[0], False))
+        # If Google Search grounding returns 429 (free-tier quota), gracefully fall back to ungrounded call.
+        attempts.append((models[0], False))
 
     for model, try_search in attempts:
         try:
@@ -109,13 +112,10 @@ def deep_think_and_research(
             }
             if try_search:
                 kwargs["tools"] = [{"type": "google_search"}]
-            if model == "gemini-4-hydrogen":
-                kwargs["generation_config"] = {
-                    "thinking_level": "medium",
-                    "max_output_tokens": 900,
-                }
-            else:
-                kwargs["generation_config"] = {"max_output_tokens": 900}
+            gen_cfg: dict[str, Any] = {"max_output_tokens": 900}
+            if model == "gemini-4-helium":
+                gen_cfg["thinking_level"] = "medium" if detail_level == "detailed" else "low"
+            kwargs["generation_config"] = gen_cfg
 
             interaction = client.interactions.create(**kwargs)
             answer = (interaction.output_text or "").strip()
