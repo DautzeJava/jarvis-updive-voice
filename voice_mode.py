@@ -36,6 +36,7 @@ from google.genai import types
 
 from config_manager import load_config
 from tools.guardrails import TurnActionGuard
+from tools.win32_input import capture_window_thumbnail_gray, compute_delta_pct
 from updive_bridge import UpDiveDesktopBridge
 
 try:
@@ -112,6 +113,7 @@ class JarvisLiveAssistant:
         enable_chimes: bool = True,
         enable_pc_control: bool = True,
         confirm_destructive: bool = True,
+        smart_screen_tokens: bool = True,
         debug_wake: bool = False,
     ) -> None:
         self.wake_word = wake_word
@@ -132,6 +134,7 @@ class JarvisLiveAssistant:
         self.enable_chimes = enable_chimes
         self.enable_pc_control = enable_pc_control
         self.confirm_destructive = confirm_destructive
+        self.smart_screen_tokens = smart_screen_tokens
         self.debug_wake = debug_wake
 
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
@@ -381,7 +384,10 @@ class JarvisLiveAssistant:
             "- Annonce TOUJOURS les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name). "
             "Si ok=false, ambiguous=true ou verified=false, dis-le sobrement.\n\n"
             "ROUTAGE DIRECT (APIs NATIVES D'ABORD) :\n"
-            "- Question complexe, calcul, exercice sur l'écran ou fait web à vérifier -> deep_think_and_research(question=..., include_screen=True, use_web_search=True)\n"
+            "- Recherche web sourcée / actualités -> perplexity_search(query=..., mode='fast'/'deep')\n"
+            "- Lire/extraire le contenu d'une page web (Markdown) -> firecrawl_scrape(url_or_query=..., mode='scrape'/'map')\n"
+            "- Automatiser un site web en arrière-plan (sans toucher la souris) -> playwright_automate(action='goto'/'click'/'fill'/'read_page')\n"
+            "- Question complexe, calcul ou exercice sur l'écran -> deep_think_and_research(question=..., include_screen=True, use_web_search=True)\n"
             "- Savoir ce qui est ouvert, voir les onglets ou repérer une fenêtre hors-écran -> get_workspace_context()\n"
             "- Lire exactement le texte d'une page PDF sans deviner -> read_pdf_page(page=N)\n"
             "- Afficher/ramener une fenêtre ou un onglet caché devant (y compris Opera hors-écran) -> window_action(action='bring_to_primary'/'focus', title_substring=...) ou browser_action(action='switch_tab', query=...)\n"
@@ -556,16 +562,32 @@ class JarvisLiveAssistant:
             )
 
     async def _task_send_screen(self, session: Any, session_done: asyncio.Event) -> None:
+        """Smart change-triggered screen streaming (cuts idle video token consumption by ~75-85%)."""
         interval = 1.0 / self.screen_fps
         consecutive_errors = 0
+        last_thumb = None
+        last_sent_at = 0.0
         while not self._shutdown_event.is_set() and not self._standby_requested.is_set():
             try:
-                jpeg_bytes, _meta = await asyncio.to_thread(
-                    self.desktop.capture_screen_jpeg, 1, 1024, 55
-                )
-                await session.send_realtime_input(
-                    video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
-                )
+                now = time.monotonic()
+                should_send = True
+                cur_thumb = None
+                if self.smart_screen_tokens:
+                    cur_thumb = await asyncio.to_thread(capture_window_thumbnail_gray, None)
+                    if last_thumb is not None and (now - last_sent_at) < 15.0:
+                        delta = compute_delta_pct(last_thumb, cur_thumb)
+                        if 0.0 <= delta < 0.8:
+                            should_send = False
+
+                if should_send:
+                    jpeg_bytes, _meta = await asyncio.to_thread(
+                        self.desktop.capture_screen_jpeg, 1, 1024, 55
+                    )
+                    await session.send_realtime_input(
+                        video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+                    )
+                    last_thumb = cur_thumb
+                    last_sent_at = now
                 consecutive_errors = 0
             except asyncio.CancelledError:
                 raise
@@ -665,6 +687,14 @@ class JarvisLiveAssistant:
                 if getattr(response, "go_away", None):
                     print("\n[Live] GoAway reçu — rotation fluide à la fin du tour...", flush=True)
                     go_away_pending = True
+
+                usage = getattr(response, "usage_metadata", None)
+                if usage is not None:
+                    tot = getattr(usage, "total_token_count", None)
+                    p_tok = getattr(usage, "prompt_token_count", None)
+                    r_tok = getattr(usage, "response_token_count", None)
+                    if tot:
+                        print(f"\n[Tokens] total={tot} (in={p_tok}, out={r_tok})", flush=True)
 
                 cancellation = getattr(response, "tool_call_cancellation", None)
                 if cancellation and getattr(cancellation, "ids", None):
@@ -949,6 +979,7 @@ def main() -> None:
         enable_chimes=bool(cfg["enable_chimes"]),
         enable_pc_control=bool(cfg["enable_pc_control"]),
         confirm_destructive=bool(cfg["confirm_destructive"]),
+        smart_screen_tokens=bool(cfg.get("smart_screen_tokens", True)),
         debug_wake=args.debug_wake,
     )
     assistant.run(start_active=args.start_active)

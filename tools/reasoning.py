@@ -86,8 +86,19 @@ def deep_think_and_research(
     )
 
     client = genai.Client(api_key=api_key, http_options={"timeout": 15_000})
+    # Disable multi-minute internal 429/503 retry loops so voice calls fail fast and fall back cleanly.
+    try:
+        client.interactions.sdk_configuration.retry_config = None
+    except Exception:
+        pass
+
     last_err = ""
-    for model in REASONING_MODELS:
+    attempts: list[tuple[str, bool]] = [(m, use_web_search) for m in REASONING_MODELS]
+    if use_web_search:
+        # If Google Search grounding returns 429 (free-tier quota), gracefully fall back to ungrounded reasoning.
+        attempts.append((REASONING_MODELS[0], False))
+
+    for model, try_search in attempts:
         try:
             kwargs: dict[str, Any] = {
                 "model": model,
@@ -96,7 +107,7 @@ def deep_think_and_research(
                 "store": False,
                 "timeout": 15.0,
             }
-            if use_web_search:
+            if try_search:
                 kwargs["tools"] = [{"type": "google_search"}]
             if model == "gemini-4-hydrogen":
                 kwargs["generation_config"] = {
@@ -121,17 +132,20 @@ def deep_think_and_research(
                                             "url": str(getattr(ann, "url", "") or ""),
                                         }
                                     )
-            return {
+            res: dict[str, Any] = {
                 "ok": bool(answer),
                 "verified": bool(answer),
                 "model": model,
                 "screen_attached": screen_attached,
-                "web_grounded": use_web_search,
+                "web_grounded": try_search,
                 "answer": answer,
                 "sources": sources[:5],
             }
+            if use_web_search and not try_search:
+                res["note"] = "Google Search Gemini indisponible (quota 429) ; réponse générée sans grounding Google."
+            return res
         except Exception as exc:
-            last_err = f"{model}: {exc}"
+            last_err = f"{model} (search={try_search}): {exc}"
             continue
 
     return {"ok": False, "verified": False, "error": f"Module de réflexion indisponible ({last_err})."}

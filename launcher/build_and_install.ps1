@@ -60,10 +60,10 @@ if (-not $SkipStartupShortcut) {
     $WshShell = New-Object -ComObject WScript.Shell
     $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
     $Shortcut.TargetPath = $OutExe
-    $Shortcut.Arguments = "--startup-prompt --delay 2"
+    $Shortcut.Arguments = "--wake-mode --delay 3"
     $Shortcut.WorkingDirectory = $ProjectDir
     $Shortcut.IconLocation = "$OutExe,0"
-    $Shortcut.Description = "Demande au demarrage de Windows si vous souhaitez activer Jarvis."
+    $Shortcut.Description = "Lance Jarvis directement en veille silencieuse au demarrage de Windows (sans pop-up)."
     $Shortcut.Save()
 
     Write-Host "      Startup shortcut installed -> $ShortcutPath"

@@ -224,6 +224,9 @@ namespace JarvisLauncher
         [DataMember(Name = "enable_overlay", EmitDefaultValue = true)] public bool EnableOverlay;
         [DataMember(Name = "confirm_destructive", EmitDefaultValue = true)] public bool ConfirmDestructive;
         [DataMember(Name = "show_console", EmitDefaultValue = true)] public bool ShowConsole;
+        [DataMember(Name = "smart_screen_tokens", EmitDefaultValue = true)] public bool SmartScreenTokens;
+        [DataMember(Name = "perplexity_api_key", EmitDefaultValue = true)] public string PerplexityApiKey;
+        [DataMember(Name = "firecrawl_api_key", EmitDefaultValue = true)] public string FirecrawlApiKey;
 
         public JarvisConfig()
         {
@@ -240,8 +243,8 @@ namespace JarvisLauncher
         {
             SchemaVersion = 1;
             StartupEnabled = true;
-            StartupBehavior = "prompt";
-            StartupDelaySeconds = 2;
+            StartupBehavior = "wake_word";
+            StartupDelaySeconds = 3;
             DefaultMode = "wake_word";
             WakeWord = "hey_jarvis";
             WakeThreshold = 0.55;
@@ -262,6 +265,9 @@ namespace JarvisLauncher
             EnableOverlay = true;
             ConfirmDestructive = true;
             ShowConsole = false;
+            SmartScreenTokens = true;
+            PerplexityApiKey = "";
+            FirecrawlApiKey = "";
         }
 
         public void Normalize()
@@ -283,7 +289,9 @@ namespace JarvisLauncher
             if (string.IsNullOrWhiteSpace(Voice)) Voice = "fr-fr-assistant-2";
             if (string.IsNullOrWhiteSpace(Hotkey)) Hotkey = "ctrl+alt+v";
             if (StartupBehavior != "prompt" && StartupBehavior != "wake_word" && StartupBehavior != "always_live")
-                StartupBehavior = "prompt";
+                StartupBehavior = "wake_word";
+            if (PerplexityApiKey == null) PerplexityApiKey = "";
+            if (FirecrawlApiKey == null) FirecrawlApiKey = "";
             if (DefaultMode != "wake_word" && DefaultMode != "always_live")
                 DefaultMode = "wake_word";
         }
@@ -390,6 +398,7 @@ namespace JarvisLauncher
                 List<string> args = new List<string>();
                 if (cfg.StartupBehavior == "prompt") args.Add("--startup-prompt");
                 else if (cfg.StartupBehavior == "always_live") args.Add("--always-live");
+                else args.Add("--wake-mode");
                 if (cfg.StartupDelaySeconds > 0)
                 {
                     args.Add("--delay");
@@ -1121,6 +1130,8 @@ namespace JarvisLauncher
         private ModernToggleSwitch _swConfirmDestructive;
         private ModernToggleSwitch _swScreenVision;
         private ModernSlider _slScreenFps;
+        private TextBox _tbPerplexityKey;
+        private TextBox _tbFirecrawlKey;
 
         public JarvisConfig EditedConfig { get { return _cfg; } }
 
@@ -1573,8 +1584,8 @@ namespace JarvisLauncher
             _swConfirmDestructive.CheckedChanged += (s, e) => { MarkDirty(); };
             c1.Controls.Add(_swConfirmDestructive);
 
-            Panel c2 = CreateCard(page, "Vision Écran Temps Réel", 204, 130);
-            AddRowLabel(c2, "Partager l'écran en direct à Gemini 4 Live", "Permet à Jarvis de voir ce que tu regardes", 42);
+            Panel c2 = CreateCard(page, "Vision Écran & Économie Tokens", 204, 128);
+            AddRowLabel(c2, "Partager l'écran (mode éco auto sur changements)", "N'envoie une image que si l'écran change (~80% d'économie)", 42);
             _swScreenVision = new ModernToggleSwitch();
             _swScreenVision.Location = new Point(482, 48);
             _swScreenVision.CheckedChanged += (s, e) =>
@@ -1584,11 +1595,34 @@ namespace JarvisLauncher
             };
             c2.Controls.Add(_swScreenVision);
 
-            AddRowLabel(c2, "Fréquence de capture écran (FPS)", "0.5 FPS = 1 image toutes les 2 secondes", 88);
+            AddRowLabel(c2, "Fréquence de vérification écran (FPS)", "0.5 FPS = vérifie toutes les 2 secondes", 88);
             _slScreenFps = new ModernSlider(0.2, 2.0, 0.1, 0.5, "{0:0.0} fps");
             _slScreenFps.Location = new Point(256, 90);
             _slScreenFps.ValueChanged += (s, e) => { MarkDirty(); };
             c2.Controls.Add(_slScreenFps);
+
+            Panel c3 = CreateCard(page, "Clés API Web (Perplexity & Firecrawl — optionnelles)", 346, 126);
+            AddRowLabel(c3, "Perplexity API Key (Sonar)", "Repli auto sur Google Search si vide", 40);
+            _tbPerplexityKey = new TextBox();
+            _tbPerplexityKey.Bounds = new Rectangle(256, 44, 270, 26);
+            _tbPerplexityKey.BackColor = Theme.BgInput;
+            _tbPerplexityKey.ForeColor = Theme.TextPrimary;
+            _tbPerplexityKey.BorderStyle = BorderStyle.FixedSingle;
+            _tbPerplexityKey.UseSystemPasswordChar = true;
+            _tbPerplexityKey.Font = new Font("Consolas", 8.8f);
+            _tbPerplexityKey.TextChanged += (s, e) => { MarkDirty(); };
+            c3.Controls.Add(_tbPerplexityKey);
+
+            AddRowLabel(c3, "Firecrawl API Key (Markdown)", "Repli auto sur Playwright local gratuit si vide", 84);
+            _tbFirecrawlKey = new TextBox();
+            _tbFirecrawlKey.Bounds = new Rectangle(256, 88, 270, 26);
+            _tbFirecrawlKey.BackColor = Theme.BgInput;
+            _tbFirecrawlKey.ForeColor = Theme.TextPrimary;
+            _tbFirecrawlKey.BorderStyle = BorderStyle.FixedSingle;
+            _tbFirecrawlKey.UseSystemPasswordChar = true;
+            _tbFirecrawlKey.Font = new Font("Consolas", 8.8f);
+            _tbFirecrawlKey.TextChanged += (s, e) => { MarkDirty(); };
+            c3.Controls.Add(_tbFirecrawlKey);
 
             return page;
         }
@@ -1707,6 +1741,8 @@ namespace JarvisLauncher
             _swScreenVision.Checked = _cfg.EnableScreenVision;
             _slScreenFps.Value = _cfg.ScreenFps;
             _slScreenFps.Enabled = _cfg.EnableScreenVision;
+            _tbPerplexityKey.Text = _cfg.PerplexityApiKey ?? "";
+            _tbFirecrawlKey.Text = _cfg.FirecrawlApiKey ?? "";
 
             if (_dirtyLabel != null) _dirtyLabel.Visible = false;
         }
@@ -1753,6 +1789,8 @@ namespace JarvisLauncher
             _cfg.ConfirmDestructive = _swConfirmDestructive.Checked;
             _cfg.EnableScreenVision = _swScreenVision.Checked;
             _cfg.ScreenFps = Math.Round(_slScreenFps.Value, 1);
+            _cfg.PerplexityApiKey = _tbPerplexityKey.Text.Trim();
+            _cfg.FirecrawlApiKey = _tbFirecrawlKey.Text.Trim();
 
             _cfg.Normalize();
             ConfigStore.Save(_cfg);

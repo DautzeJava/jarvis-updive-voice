@@ -27,6 +27,7 @@ from tools.system_control import (
     system_status,
 )
 from tools.ui_control import click_ui_element, list_ui_controls, type_into_field
+from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate
 from tools.win32_input import (
     capture_window_thumbnail_gray,
     compute_delta_pct,
@@ -790,6 +791,86 @@ class ToolRegistry:
                     },
                 },
                 handler=lambda a: self.docs.read_pdf_page(**a),
+            )
+        )
+
+        # --- 4c. Perplexity, Firecrawl & Playwright Web Agents ---
+        self.register(
+            ToolSpec(
+                name="perplexity_search",
+                domain="web_agent",
+                mutating=False,
+                needs_post_frame=False,
+                description=(
+                    "Cited real-time web research via Perplexity Sonar API (auto-falls back to Gemini Google Search "
+                    "if PERPLEXITY_API_KEY is not set). Ideal for current news, comparisons, docs, and verified facts."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Web research question."},
+                        "mode": {"type": "STRING", "enum": ["fast", "deep"], "description": "fast=sonar, deep=sonar-pro."},
+                        "recency": {"type": "STRING", "enum": ["hour", "day", "week", "month", "year"]},
+                    },
+                    "required": ["query"],
+                },
+                handler=lambda a: perplexity_search(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="firecrawl_scrape",
+                domain="web_agent",
+                mutating=False,
+                needs_post_frame=False,
+                description=(
+                    "Extract clean Markdown content from ANY webpage URL (mode='scrape'), list site links (mode='map'), "
+                    "or web search (mode='search') via Firecrawl API — automatically falls back to local Playwright Chromium "
+                    "extraction for free when FIRECRAWL_API_KEY is not configured!"
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "url_or_query": {"type": "STRING", "description": "Target webpage URL (for scrape/map) or search query."},
+                        "mode": {"type": "STRING", "enum": ["scrape", "search", "map"]},
+                        "max_chars": {"type": "INTEGER"},
+                    },
+                    "required": ["url_or_query"],
+                },
+                handler=lambda a: firecrawl_scrape(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="playwright_automate",
+                domain="web_agent",
+                mutating=True,
+                read_only_actions=frozenset({"read_page"}),
+                needs_post_frame=False,
+                description=(
+                    "Persistent Playwright Chromium browser automation in the background (never steals user's mouse!). "
+                    "Use to navigate websites (goto), read JS-rendered pages (read_page), click web buttons/links by text (click), "
+                    "fill web forms (fill), press keys (press_key), save page screenshots (screenshot), or close."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {
+                            "type": "STRING",
+                            "enum": ["goto", "read_page", "click", "fill", "press_key", "screenshot", "close"],
+                        },
+                        "url": {"type": "STRING", "description": "Target URL (for action='goto')."},
+                        "selector_or_text": {"type": "STRING", "description": "Visible button/link text, field label/placeholder, or CSS selector."},
+                        "text": {"type": "STRING", "description": "Text to type (for fill) or key name (for press_key)."},
+                        "submit": {"type": "BOOLEAN", "description": "Press Enter after filling (for fill)."},
+                        "headless": {"type": "BOOLEAN", "description": "Run headless in background (default true; set false to show browser window)."},
+                        "wait_seconds": {"type": "NUMBER"},
+                    },
+                    "required": ["action"],
+                },
+                handler=lambda a: playwright_automate(**a),
             )
         )
 

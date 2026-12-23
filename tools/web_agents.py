@@ -1,0 +1,587 @@
+"""Web Intelligence & Browser Automation Module: Perplexity + Firecrawl + Playwright.
+
+Combines three complementary web tools with graceful zero-key fallbacks:
+1. perplexity_search: Direct Perplexity Sonar API (PERPLEXITY_API_KEY) for cited web answers;
+   automatically falls back to Gemini Google Search grounding if no Perplexity key is set.
+2. firecrawl_scrape: Direct Firecrawl v1 API (FIRECRAWL_API_KEY) for clean Markdown scraping,
+   web search, and site mapping; automatically falls back to local Playwright headless Chromium
+   + BeautifulSoup main-content extraction when no Firecrawl key is set (100% free!).
+3. playwright_automate: Persistent, thread-safe Playwright Chromium session supporting
+   goto, read_page, click (semantic role/text/CSS), fill (label/placeholder/CSS), press_key,
+   screenshot, and close — without stealing the user's mouse or Opera GX focus!
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from pathlib import Path
+import queue
+import re
+import threading
+import time
+from typing import Any
+
+from bs4 import BeautifulSoup
+import requests
+
+from config_manager import load_config
+from tools.reasoning import deep_think_and_research
+
+
+def _resolve_secret(env_name: str, config_key: str) -> str:
+    """Resolve an API key from process env, Windows User/Machine env, or Jarvis config.json."""
+    val = (os.environ.get(env_name) or "").strip()
+    if val:
+        return val
+    try:
+        cfg = load_config()
+        cval = (cfg.get(config_key) or "").strip()
+        if cval:
+            return cval
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import winreg
+
+            for root, sub in (
+                (winreg.HKEY_CURRENT_USER, "Environment"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            ):
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        rval, _ = winreg.QueryValueEx(k, env_name)
+                        if rval and str(rval).strip():
+                            return str(rval).strip()
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    return ""
+
+
+def _html_to_clean_markdown(html: str, max_chars: int = 4500) -> tuple[str, str, list[dict[str, str]]]:
+    """Extract clean readable text, title, and top links from rendered HTML using BeautifulSoup."""
+    soup = BeautifulSoup(html, "html.parser")
+    title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
+
+    # Collect top clean links before stripping navigation
+    links: list[dict[str, str]] = []
+    seen_href: set[str] = set()
+    for a in soup.find_all("a", href=True):
+        href = str(a["href"]).strip()
+        txt = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+        if txt and href.startswith(("http://", "https://")) and href not in seen_href:
+            seen_href.add(href)
+            links.append({"text": txt[:80], "url": href})
+            if len(links) >= 15:
+                break
+
+    for tag in soup(["script", "style", "noscript", "svg", "iframe", "header", "footer", "nav", "aside"]):
+        tag.decompose()
+
+    main = soup.find("main") or soup.find("article") or soup.body or soup
+    raw_lines = [line.strip() for line in main.get_text("\n").splitlines()]
+    clean_lines = [ln for ln in raw_lines if len(ln) >= 2]
+    text = "\n".join(clean_lines)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return title, text[:max_chars], links
+
+
+def _duckduckgo_web_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
+    """Fast, zero-key live web search via DuckDuckGo HTML endpoint."""
+    try:
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query},
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return []
+        soup = BeautifulSoup(resp.text, "html.parser")
+        results: list[dict[str, str]] = []
+        for card in soup.select("div.result")[: max_results * 2]:
+            a = card.select_one("a.result__a")
+            if not a:
+                continue
+            title = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+            href = str(a.get("href") or "").strip()
+            snip_el = card.select_one(".result__snippet")
+            snippet = re.sub(r"\s+", " ", snip_el.get_text(" ", strip=True)) if snip_el else ""
+            if title and href.startswith(("http://", "https://")):
+                results.append({"title": title[:120], "url": href, "snippet": snippet[:350]})
+                if len(results) >= max_results:
+                    break
+        return results
+    except Exception:
+        return []
+
+
+# =============================================================================
+# 1. Perplexity Sonar Search
+# =============================================================================
+
+
+def perplexity_search(
+    query: str,
+    mode: str = "fast",
+    recency: str | None = None,
+) -> dict[str, Any]:
+    """Query Perplexity Sonar API for up-to-date cited answers (with free DuckDuckGo + Gemini fallback)."""
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "verified": False, "error": "Requête Perplexity vide."}
+
+    api_key = _resolve_secret("PERPLEXITY_API_KEY", "perplexity_api_key")
+    if not api_key:
+        # Seamless zero-key fallback: real-time DuckDuckGo web results + Gemini synthesis!
+        web_hits = _duckduckgo_web_search(q, max_results=5)
+        citations = [h["url"] for h in web_hits]
+        if web_hits:
+            context_block = "\n".join(
+                f"- {h['title']} ({h['url']}): {h['snippet']}" for h in web_hits
+            )
+            synth_prompt = (
+                f"Question utilisateur : {q}\n\n"
+                f"Résultats web en direct (DuckDuckGo) :\n{context_block}\n\n"
+                "Réponds de manière factuelle et concise en te basant sur ces résultats web récents."
+            )
+            fb = deep_think_and_research(
+                question=synth_prompt, include_screen=False, use_web_search=False, detail_level="concise"
+            )
+            if fb.get("ok"):
+                fb["backend"] = "duckduckgo_gemini_fallback"
+                fb["web_grounded"] = True
+                fb["citations"] = citations
+                fb["perplexity_key_configured"] = False
+                fb["note"] = (
+                    "PERPLEXITY_API_KEY non configurée : recherche web temps réel DuckDuckGo + synthèse Gemini. "
+                    "Ajoute ta clé dans Paramètres Jarvis pour utiliser l'API Perplexity Sonar."
+                )
+                return fb
+            return {
+                "ok": True,
+                "verified": True,
+                "backend": "duckduckgo_direct_fallback",
+                "web_grounded": True,
+                "answer": " ".join(f"{h['title']}: {h['snippet']}" for h in web_hits[:3])[:700],
+                "citations": citations,
+                "perplexity_key_configured": False,
+            }
+
+        fb = deep_think_and_research(question=q, include_screen=False, use_web_search=True, detail_level="concise")
+        fb["backend"] = "gemini_fallback"
+        fb["perplexity_key_configured"] = False
+        return fb
+
+    model = "sonar-pro" if (mode or "").strip().lower() == "deep" else "sonar"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Tu es le module de recherche Perplexity de l'assistant vocal Jarvis. "
+                    "Réponds en français clair, factuel et concis (2 à 3 phrases courtes sans markdown) "
+                    "pour une lecture orale naturelle."
+                ),
+            },
+            {"role": "user", "content": q},
+        ],
+        "temperature": 0.2,
+    }
+    if recency and recency.lower() in ("hour", "day", "week", "month", "year"):
+        payload["search_recency_filter"] = recency.lower()
+
+    try:
+        resp = requests.post(
+            "https://api.perplexity.ai/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=20.0,
+        )
+        if resp.status_code != 200:
+            return {
+                "ok": False,
+                "verified": False,
+                "error": f"Perplexity HTTP {resp.status_code}: {resp.text[:250]}",
+            }
+        data = resp.json()
+        choices = data.get("choices") or []
+        answer = (choices[0].get("message", {}).get("content", "") if choices else "").strip()
+        citations = data.get("citations") or []
+        return {
+            "ok": bool(answer),
+            "verified": bool(answer),
+            "backend": f"perplexity:{model}",
+            "answer": answer,
+            "citations": citations[:6],
+        }
+    except Exception as exc:
+        return {"ok": False, "verified": False, "error": f"Erreur API Perplexity : {exc}"}
+
+
+# =============================================================================
+# 2. Dedicated Single-Thread Persistent Playwright Controller
+# =============================================================================
+
+
+class PlaywrightWorker:
+    """Runs sync Playwright exclusively on its own dedicated thread (Playwright greenlet safety!)."""
+
+    def __init__(self) -> None:
+        self._cmd_q: queue.Queue[tuple[str, dict[str, Any], queue.Queue[dict[str, Any]]]] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_thread(self) -> None:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._worker_loop, name="JarvisPlaywrightThread", daemon=True
+                )
+                self._thread.start()
+
+    def call(self, action: str, args: dict[str, Any], timeout: float = 35.0) -> dict[str, Any]:
+        self._ensure_thread()
+        reply_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        self._cmd_q.put((action, args, reply_q))
+        try:
+            return reply_q.get(timeout=timeout)
+        except queue.Empty:
+            return {"ok": False, "verified": False, "error": f"Timeout Playwright ({timeout}s) sur '{action}'."}
+
+    def _worker_loop(self) -> None:
+        pw = None
+        browser = None
+        context = None
+        page = None
+        current_headless: bool | None = None
+
+        def _ensure_page(headless: bool = True) -> Any:
+            nonlocal pw, browser, context, page, current_headless
+            from playwright.sync_api import sync_playwright
+
+            if browser is not None and current_headless != headless:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                browser = None
+                context = None
+                page = None
+
+            if pw is None:
+                pw = sync_playwright().start()
+            if browser is None:
+                browser = pw.chromium.launch(headless=headless)
+                current_headless = headless
+                context = browser.new_context(
+                    viewport={"width": 1366, "height": 860},
+                    locale="fr-FR",
+                )
+                page = context.new_page()
+            elif page is None or page.is_closed():
+                page = context.new_page()
+            return page
+
+        def _page_snapshot(p: Any, max_chars: int = 3200) -> dict[str, Any]:
+            html = p.content()
+            title, text, links = _html_to_clean_markdown(html, max_chars=max_chars)
+            return {
+                "url": p.url,
+                "title": title or p.title(),
+                "text": text,
+                "links": links[:10],
+            }
+
+        while True:
+            action, args, reply_q = self._cmd_q.get()
+            try:
+                act = (action or "").strip().lower()
+                headless = bool(args.get("headless", True))
+
+                if act == "close":
+                    if browser is not None:
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
+                    if pw is not None:
+                        try:
+                            pw.stop()
+                        except Exception:
+                            pass
+                    browser = context = page = pw = None
+                    current_headless = None
+                    reply_q.put({"ok": True, "verified": True, "action": "close"})
+                    continue
+
+                if act == "goto":
+                    url = str(args.get("url") or "").strip()
+                    if not url:
+                        reply_q.put({"ok": False, "verified": False, "error": "URL manquante pour goto."})
+                        continue
+                    if not url.startswith(("http://", "https://")):
+                        url = "https://" + url
+                    p = _ensure_page(headless=headless)
+                    p.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    wait_s = max(0.2, min(float(args.get("wait_seconds", 0.8)), 5.0))
+                    time.sleep(wait_s)
+                    snap = _page_snapshot(p, max_chars=int(args.get("max_chars", 3200)))
+                    reply_q.put({"ok": True, "verified": True, "action": "goto", **snap})
+                    continue
+
+                if page is None or page.is_closed():
+                    reply_q.put(
+                        {
+                            "ok": False,
+                            "verified": False,
+                            "error": "Aucune page Playwright ouverte : appelle d'abord playwright_automate(action='goto', url=...).",
+                        }
+                    )
+                    continue
+
+                if act == "read_page":
+                    snap = _page_snapshot(page, max_chars=int(args.get("max_chars", 4200)))
+                    reply_q.put({"ok": True, "verified": True, "action": "read_page", **snap})
+                elif act == "click":
+                    target = str(args.get("selector_or_text") or "").strip()
+                    if not target:
+                        reply_q.put({"ok": False, "verified": False, "error": "selector_or_text requis pour click."})
+                        continue
+                    clicked_by = ""
+                    for strat_name, locator in (
+                        ("role_button", page.get_by_role("button", name=re.compile(re.escape(target), re.I))),
+                        ("role_link", page.get_by_role("link", name=re.compile(re.escape(target), re.I))),
+                        ("text", page.get_by_text(target, exact=False)),
+                        ("css", page.locator(target)),
+                    ):
+                        try:
+                            if locator.count() > 0:
+                                locator.first.click(timeout=5000)
+                                clicked_by = strat_name
+                                break
+                        except Exception:
+                            continue
+                    if not clicked_by:
+                        reply_q.put({"ok": False, "verified": False, "error": f"Élément web '{target}' introuvable sur {page.url}."})
+                        continue
+                    time.sleep(0.5)
+                    snap = _page_snapshot(page, max_chars=2200)
+                    reply_q.put({"ok": True, "verified": True, "action": "click", "method": clicked_by, **snap})
+                elif act == "fill":
+                    target = str(args.get("selector_or_text") or "").strip()
+                    val = str(args.get("text") or "")
+                    if not target:
+                        reply_q.put({"ok": False, "verified": False, "error": "selector_or_text requis pour fill."})
+                        continue
+                    filled_by = ""
+                    for strat_name, locator in (
+                        ("label", page.get_by_label(target, exact=False)),
+                        ("placeholder", page.get_by_placeholder(target, exact=False)),
+                        ("role_textbox", page.get_by_role("textbox", name=re.compile(re.escape(target), re.I))),
+                        ("css", page.locator(target)),
+                    ):
+                        try:
+                            if locator.count() > 0:
+                                locator.first.fill(val, timeout=5000)
+                                filled_by = strat_name
+                                break
+                        except Exception:
+                            continue
+                    if not filled_by:
+                        reply_q.put({"ok": False, "verified": False, "error": f"Champ web '{target}' introuvable sur {page.url}."})
+                        continue
+                    if args.get("submit"):
+                        page.keyboard.press("Enter")
+                        time.sleep(0.7)
+                    reply_q.put(
+                        {
+                            "ok": True,
+                            "verified": True,
+                            "action": "fill",
+                            "method": filled_by,
+                            "url": page.url,
+                            "title": page.title(),
+                        }
+                    )
+                elif act == "press_key":
+                    key = str(args.get("text") or args.get("selector_or_text") or "Enter")
+                    page.keyboard.press(key)
+                    time.sleep(0.35)
+                    reply_q.put({"ok": True, "verified": True, "action": "press_key", "key": key, "url": page.url})
+                elif act == "screenshot":
+                    desktop = Path.home() / "Desktop"
+                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    out_path = desktop / f"Capture_Web_{ts}.png"
+                    page.screenshot(path=str(out_path), full_page=False)
+                    reply_q.put(
+                        {
+                            "ok": True,
+                            "verified": out_path.is_file(),
+                            "action": "screenshot",
+                            "path": str(out_path),
+                            "url": page.url,
+                        }
+                    )
+                else:
+                    reply_q.put({"ok": False, "verified": False, "error": f"Action Playwright inconnue : '{act}'"})
+            except Exception as exc:
+                reply_q.put({"ok": False, "verified": False, "error": f"Erreur Playwright : {exc}"})
+
+
+_PW_WORKER = PlaywrightWorker()
+
+
+def playwright_automate(
+    action: str,
+    url: str | None = None,
+    selector_or_text: str | None = None,
+    text: str | None = None,
+    submit: bool = False,
+    headless: bool = True,
+    wait_seconds: float = 0.8,
+) -> dict[str, Any]:
+    """Control a persistent Playwright Chromium browser (goto, read_page, click, fill, press_key, screenshot, close)."""
+    return _PW_WORKER.call(
+        action,
+        {
+            "url": url,
+            "selector_or_text": selector_or_text,
+            "text": text,
+            "submit": submit,
+            "headless": headless,
+            "wait_seconds": wait_seconds,
+        },
+    )
+
+
+# =============================================================================
+# 3. Firecrawl Scrape / Search / Map (with Free Local Playwright Fallback!)
+# =============================================================================
+
+
+def firecrawl_scrape(
+    url_or_query: str,
+    mode: str = "scrape",
+    max_chars: int = 4500,
+) -> dict[str, Any]:
+    """Extract clean Markdown from any URL (or search/map a site) via Firecrawl API or local Playwright fallback."""
+    target = (url_or_query or "").strip()
+    if not target:
+        return {"ok": False, "verified": False, "error": "URL ou requête vide pour firecrawl_scrape."}
+
+    m = (mode or "scrape").strip().lower()
+    api_key = _resolve_secret("FIRECRAWL_API_KEY", "firecrawl_api_key")
+
+    if api_key:
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        try:
+            if m == "scrape":
+                url = target if target.startswith(("http://", "https://")) else "https://" + target
+                r = requests.post(
+                    "https://api.firecrawl.dev/v1/scrape",
+                    headers=headers,
+                    json={"url": url, "formats": ["markdown"], "onlyMainContent": True},
+                    timeout=25.0,
+                )
+                if r.status_code == 200:
+                    data = r.json().get("data") or {}
+                    md = (data.get("markdown") or "").strip()
+                    meta = data.get("metadata") or {}
+                    return {
+                        "ok": bool(md),
+                        "verified": bool(md),
+                        "backend": "firecrawl_api",
+                        "url": url,
+                        "title": meta.get("title", ""),
+                        "markdown": md[:max_chars],
+                        "truncated": len(md) > max_chars,
+                    }
+            elif m == "search":
+                r = requests.post(
+                    "https://api.firecrawl.dev/v1/search",
+                    headers=headers,
+                    json={"query": target, "limit": 5},
+                    timeout=25.0,
+                )
+                if r.status_code == 200:
+                    items = r.json().get("data") or []
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "backend": "firecrawl_api",
+                        "count": len(items),
+                        "results": [
+                            {
+                                "title": it.get("title", ""),
+                                "url": it.get("url", ""),
+                                "snippet": (it.get("description") or it.get("markdown") or "")[:400],
+                            }
+                            for it in items[:5]
+                        ],
+                    }
+            elif m == "map":
+                url = target if target.startswith(("http://", "https://")) else "https://" + target
+                r = requests.post(
+                    "https://api.firecrawl.dev/v1/map",
+                    headers=headers,
+                    json={"url": url, "limit": 25},
+                    timeout=20.0,
+                )
+                if r.status_code == 200:
+                    links = r.json().get("links") or []
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "backend": "firecrawl_api",
+                        "count": len(links),
+                        "links": links[:25],
+                    }
+        except Exception as exc:
+            # Fall through cleanly to local Playwright extraction!
+            print(f"[Firecrawl] API fallback to local Playwright: {exc}")
+
+    # Free local fallback when FIRECRAWL_API_KEY is not set (or API unreachable)
+    if m in ("scrape", "map"):
+        pw_res = _PW_WORKER.call("goto", {"url": target, "headless": True, "max_chars": max_chars})
+        if not pw_res.get("ok"):
+            return pw_res
+        if m == "map":
+            return {
+                "ok": True,
+                "verified": True,
+                "backend": "playwright_local_fallback",
+                "url": pw_res.get("url"),
+                "title": pw_res.get("title"),
+                "links": pw_res.get("links", []),
+            }
+        return {
+            "ok": True,
+            "verified": True,
+            "backend": "playwright_local_fallback",
+            "url": pw_res.get("url"),
+            "title": pw_res.get("title"),
+            "markdown": pw_res.get("text", ""),
+            "links": pw_res.get("links", [])[:6],
+        }
+
+    # mode == "search" without Firecrawl key -> live DuckDuckGo web search
+    hits = _duckduckgo_web_search(target, max_results=5)
+    if hits:
+        return {
+            "ok": True,
+            "verified": True,
+            "backend": "duckduckgo_local_fallback",
+            "count": len(hits),
+            "results": hits,
+        }
+    fb = deep_think_and_research(question=target, include_screen=False, use_web_search=False, detail_level="concise")
+    fb["backend"] = "gemini_fallback"
+    return fb

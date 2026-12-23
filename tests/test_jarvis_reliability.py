@@ -24,6 +24,7 @@ from tools.productivity import clipboard_action, timer_alarm
 from tools.reasoning import deep_think_and_research, get_workspace_context
 from tools.system_control import audio_control, brightness_control, system_status
 from tools.ui_control import list_ui_controls
+from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate
 from tools.win32_input import INPUT, enumerate_windows
 from updive_bridge import UpDiveDesktopBridge
 from voice_mode import (
@@ -63,6 +64,7 @@ def test_registry_and_blocking_schemas() -> None:
     assert "click_ui_element" in names and "type_into_field" in names and "list_ui_controls" in names
     assert "clipboard_action" in names and "timer_alarm" in names and "quick_pc_action" in names
     assert "deep_think_and_research" in names and "get_workspace_context" in names and "read_pdf_page" in names
+    assert "perplexity_search" in names and "firecrawl_scrape" in names and "playwright_automate" in names
     for d in decls:
         assert d.behavior == types.Behavior.BLOCKING, f"{d.name} is NOT BLOCKING!"
 
@@ -217,6 +219,27 @@ async def test_gemini_live_full_config() -> None:
         print(f"[PASS] Gemini 4 Live ({DEFAULT_LIVE_MODEL}) connected with {len(decls)} BLOCKING tools + compression + resumption.")
 
 
+def test_web_agents_perplexity_firecrawl_playwright() -> None:
+    # 1. Playwright headless Chromium real web navigation & extraction
+    pw = playwright_automate("goto", url="https://fr.wikipedia.org/wiki/Bruxelles", headless=True, wait_seconds=0.4)
+    assert pw["ok"] and pw["verified"] and "Bruxelles" in (pw.get("title") or "") + (pw.get("text") or ""), f"Playwright failed: {pw}"
+    pw_close = playwright_automate("close")
+    assert pw_close["ok"]
+
+    # 2. Firecrawl scrape (uses Firecrawl API if key set, else local Playwright fallback!)
+    fc = firecrawl_scrape("https://fr.wikipedia.org/wiki/Bruxelles", mode="scrape", max_chars=500)
+    assert fc["ok"] and fc["verified"] and "Bruxelles" in fc.get("markdown", ""), f"Firecrawl failed: {fc}"
+    playwright_automate("close")
+
+    # 3. Perplexity search (uses Sonar API if key set, else Gemini Google Search fallback!)
+    px = perplexity_search("Capitale de la Belgique ? Réponds en 3 mots max.", mode="fast")
+    assert px["ok"] and "bruxelles" in px.get("answer", "").lower(), f"Perplexity failed: {px}"
+    print(
+        f"[PASS] Web Agents verified: Playwright (Chromium OK), Firecrawl ({fc.get('backend')}), "
+        f"Perplexity ({px.get('backend')} -> {px.get('answer', '').strip()[:50]})."
+    )
+
+
 def test_desktop_exe_and_startup() -> None:
     exe = Path.home() / "Desktop" / "Jarvis.exe"
     lnk = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "JarvisStartup.lnk"
@@ -233,6 +256,7 @@ def main() -> None:
     test_silero_vad_wakeword_silence()
     test_semantic_uia_and_productivity()
     test_native_audio_brightness_and_pdf()
+    test_web_agents_perplexity_firecrawl_playwright()
     asyncio.run(test_gemini_live_full_config())
     test_desktop_exe_and_startup()
     print("\nALL TESTS PASSED (ZERO WARNINGS, ZERO ERRORS)!")

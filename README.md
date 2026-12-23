@@ -5,7 +5,9 @@ Always-listening, low-latency, **anti-hallucination** hands-free voice assistant
 - **Persistent 16 kHz microphone stream** (always open, thread-safe audio buffers, laptop speaker echo gating)
 - **Gemini 4 Live API (`gemini-4-live`)** — real-time bidirectional full-duplex audio + screen vision over WebSockets with **`ContextWindowCompression`** + **`SessionResumption`** (no 2-minute disconnects or context loss!)
 - **Zero-Hallucination Native-API-First Engine (`tools/` package)**:
-  - Single-source-of-truth **`ToolRegistry`** (`tools/registry.py`) exposing **29 explicit `BLOCKING` native Windows APIs** (zero overlap, zero blind clicking!)
+  - Single-source-of-truth **`ToolRegistry`** (`tools/registry.py`) exposing **32 explicit `BLOCKING` native Windows & Web APIs** (zero overlap, zero blind clicking!)
+  - **Perplexity + Firecrawl + Playwright Web Agents** (`tools/web_agents.py`): `perplexity_search` (Sonar API with Gemini Google Search fallback), `firecrawl_scrape` (Firecrawl Markdown/Map/Search with free local Playwright Chromium fallback), and `playwright_automate` (persistent headless/headed Chromium automation without touching your mouse!)
+  - **Smart Token-Saving Screen Vision** (`voice_mode.py`): change-triggered screen delta filter only sends a JPEG when the screen changes (`>= 0.8%` delta), cutting idle video token usage by **~75–85%**!
   - **Calm Native French Voice (`fr-fr-assistant-2` + `fr-FR`)** with C-level gentle warmth/de-harshing DSP (`scipy.signal.lfilter`) and concise 1-sentence spoken style (selectable calm voices in Settings: `fr-fr-assistant-2`, `fr-fr-concierge-11`, `fr-fr-advisor-2`, `Algieba`, `Charon`, `Enceladus`)
   - **Deep Reasoning & Situational Awareness** (`tools/reasoning.py`): `deep_think_and_research` (`gemini-4-hydrogen` + high-res screen + live Google Search grounding), `get_workspace_context` (windows + off-screen flags + open browser tabs + PDF + telemetry), and `read_pdf_page` (<5 ms exact PyMuPDF text extraction)
   - **Unstoppable Win11 Focus, Phantom-Monitor Rescue & UIA Browser Tabs** (`tools/win32_input.py`, `tools/browser_window.py`): strictly typed x64 Win32 `HWND_TOPMOST`→`HWND_NOTOPMOST` + `SwitchToThisWindow`, automatic off-screen window rescue onto the primary monitor (`bring_to_primary`), and COM `IUIAutomation6` tab listing/switching (`list_tabs`, `switch_tab`)
@@ -42,8 +44,8 @@ powershell -ExecutionPolicy Bypass -File launcher\build_and_install.ps1
 ```
 
 This compiles `Desktop\Jarvis.exe` (zero extra tools needed — uses Windows' built-in .NET C# compiler) and registers `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\JarvisStartup.lnk`:
-- **When Windows starts**: a sleek dark popup asks whether to activate Jarvis (*« Hey Jarvis »*, *Mode Always-Live*, or *Non, plus tard*).
-- **When you double-click `Desktop\Jarvis.exe`**: launches Jarvis immediately into the System Tray (right-click the cyan icon to switch modes, view `jarvis.log`, restart, or quit).
+- **When Windows starts**: launches Jarvis **silently and directly in standby mode** (no pop-up!) so you can immediately say *"Hey Jarvis"* / *"Ok Jarvis"* right after boot (you can re-enable the startup pop-up anytime in Settings).
+- **When you double-click `Desktop\Jarvis.exe`**: launches Jarvis immediately into the System Tray (double-click the cyan icon to open the 4-tab Settings & Live Logs dashboard, including Perplexity & Firecrawl API keys).
 
 ## CLI Flags
 

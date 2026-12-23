@@ -15,8 +15,8 @@ from typing import Any
 DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": 1,
     "startup_enabled": True,
-    "startup_behavior": "prompt",  # "prompt" | "wake_word" | "always_live"
-    "startup_delay_seconds": 2,
+    "startup_behavior": "wake_word",  # "wake_word" (direct silent) | "prompt" | "always_live"
+    "startup_delay_seconds": 3,
     "default_mode": "wake_word",   # "wake_word" | "always_live"
     "wake_word": "hey_jarvis",
     "wake_threshold": 0.55,
@@ -37,6 +37,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_overlay": True,
     "confirm_destructive": True,
     "show_console": False,
+    "smart_screen_tokens": True,
+    "perplexity_api_key": "",
+    "firecrawl_api_key": "",
 }
 
 
@@ -60,7 +63,7 @@ def _clamp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out["startup_delay_seconds"] = max(0, min(30, int(out.get("startup_delay_seconds", 2))))
 
     if out.get("startup_behavior") not in ("prompt", "wake_word", "always_live"):
-        out["startup_behavior"] = "prompt"
+        out["startup_behavior"] = "wake_word"
     if out.get("default_mode") not in ("wake_word", "always_live"):
         out["default_mode"] = "wake_word"
 
