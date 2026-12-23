@@ -32,7 +32,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_echo_gate": True,
     "enable_chimes": True,
     "enable_pc_control": True,
-    "enable_screen_vision": True,
+    "enable_screen_vision": False,
     "screen_fps": 0.5,
     "enable_overlay": True,
     "confirm_destructive": True,

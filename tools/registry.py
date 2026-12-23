@@ -330,25 +330,17 @@ class ToolRegistry:
                 mutating=True,
                 read_only_actions=frozenset({"get", "list_apps"}),
                 needs_post_frame=False,
-                description=(
-                    "MANDATORY native Windows Core Audio API (pycaw) for ALL volume and mute requests — "
-                    "master PC volume OR per-app volume (e.g. Spotify, Opera). Reads back exact verified 0-100% level. "
-                    "NEVER click taskbar volume or send keyboard volume keys; ALWAYS report the exact volume_after returned."
-                ),
+                description="Native Core Audio volume/mute (master or per-app). Always report verified volume_after.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {
                             "type": "STRING",
                             "enum": ["get", "set", "change", "mute", "unmute", "toggle_mute", "list_apps"],
-                            "description": "Use 'set' with level (0-100), 'change' with delta (+15/-15), 'mute'/'unmute', or 'get'.",
                         },
-                        "level": {"type": "INTEGER", "description": "Exact target volume percentage 0..100 (for action='set')."},
-                        "delta": {"type": "INTEGER", "description": "Relative volume change e.g. +15 or -20 (for action='change')."},
-                        "app_name": {
-                            "type": "STRING",
-                            "description": "Optional app/process name (e.g. 'spotify', 'opera', 'discord') for per-app mixer volume.",
-                        },
+                        "level": {"type": "INTEGER", "description": "0..100 (for set)"},
+                        "delta": {"type": "INTEGER", "description": "+/-% (for change)"},
+                        "app_name": {"type": "STRING", "description": "Optional app (spotify, opera)"},
                     },
                     "required": ["action"],
                 },
@@ -363,16 +355,13 @@ class ToolRegistry:
                 mutating=True,
                 read_only_actions=frozenset({"get"}),
                 needs_post_frame=False,
-                description=(
-                    "MANDATORY native Windows WMI/DDC-CI API for ALL screen brightness requests (0-100%). "
-                    "Reads back exact verified brightness_after. NEVER open Windows Settings to change brightness."
-                ),
+                description="Native WMI screen brightness (0-100%). Report brightness_after.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {"type": "STRING", "enum": ["get", "set", "change"]},
-                        "level": {"type": "INTEGER", "description": "Target brightness 0..100 (for 'set')."},
-                        "delta": {"type": "INTEGER", "description": "Relative brightness change e.g. +20 or -20 (for 'change')."},
+                        "level": {"type": "INTEGER"},
+                        "delta": {"type": "INTEGER"},
                     },
                     "required": ["action"],
                 },
@@ -386,10 +375,7 @@ class ToolRegistry:
                 domain="system_media",
                 mutating=True,
                 needs_post_frame=False,
-                description=(
-                    "MANDATORY native media playback controller for Spotify, YouTube, VLC, etc. "
-                    "(play/pause, next track, previous track, stop). NEVER use keyboard_action for media keys."
-                ),
+                description="Native media playback control (Spotify, YouTube, VLC).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -410,7 +396,7 @@ class ToolRegistry:
                 domain="system_info",
                 mutating=False,
                 needs_post_frame=False,
-                description="Read factual Windows telemetry: battery %, current volume & brightness, date/time, or clipboard text.",
+                description="Read PC telemetry: battery, audio/brightness, time/date, or clipboard.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -432,16 +418,13 @@ class ToolRegistry:
                 domain="files",
                 mutating=False,
                 needs_post_frame=False,
-                description=(
-                    "Instant accent- & typo-tolerant fuzzy search over the user's PC files & folders "
-                    "(Desktop, Documents, Downloads, UV courses, OneDrive, plus Everything CLI if installed)."
-                ),
+                description="Fast fuzzy search across PC files & folders (Desktop, Documents, Downloads, UV, OneDrive).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "query": {"type": "STRING", "description": "File/folder keywords (e.g. 'algebre', 'electrostatique', 'cv')."},
-                        "file_type": {"type": "STRING", "description": "Optional filter: 'pdf', 'doc', 'word', 'excel', 'ppt', 'image', 'video', 'code', 'folder'."},
-                        "folder": {"type": "STRING", "description": "Optional folder shortcut: 'bureau', 'desktop', 'documents', 'downloads', 'uv', or path."},
+                        "query": {"type": "STRING"},
+                        "file_type": {"type": "STRING", "description": "pdf, doc, excel, ppt, image, video, code, folder"},
+                        "folder": {"type": "STRING", "description": "bureau, documents, downloads, uv, or path"},
                         "limit": {"type": "INTEGER"},
                     },
                     "required": ["query"],
@@ -456,21 +439,16 @@ class ToolRegistry:
                 domain="files",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "MANDATORY tool to open ANY file, folder, or PDF directly via Windows OS. "
-                    "For PDFs, pass page=N (to open straight at page N!) OR search_in_pdf='topic' "
-                    "(searches the PDF text/TOC in <20ms with PyMuPDF and opens straight to the matching page!). "
-                    "NEVER claim a file is open unless ok=true. If ambiguous=true, list the top 2-3 candidates and ask."
-                ),
+                description="Open any file, folder, or PDF (supports page=N or search_in_pdf='topic').",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "query_or_path": {"type": "STRING", "description": "File/folder spoken name, shortcut ('bureau', 'uv', 'downloads'), or full path."},
-                        "file_type": {"type": "STRING", "description": "Optional filter: 'pdf', 'doc', 'folder', 'image', etc."},
-                        "folder": {"type": "STRING", "description": "Optional folder scope (e.g. 'uv', 'documents')."},
-                        "page": {"type": "INTEGER", "description": "Optional 1-based page number to open a PDF directly at that page!"},
-                        "search_in_pdf": {"type": "STRING", "description": "Optional keyword/chapter to locate inside the PDF and open directly at that page!"},
-                        "reveal_in_explorer": {"type": "BOOLEAN", "description": "Highlight item in Explorer instead of opening it."},
+                        "query_or_path": {"type": "STRING"},
+                        "file_type": {"type": "STRING"},
+                        "folder": {"type": "STRING"},
+                        "page": {"type": "INTEGER", "description": "1-based PDF page"},
+                        "search_in_pdf": {"type": "STRING", "description": "Locate topic in PDF & open page"},
+                        "reveal_in_explorer": {"type": "BOOLEAN"},
                     },
                     "required": ["query_or_path"],
                 },
@@ -484,11 +462,11 @@ class ToolRegistry:
                 domain="files",
                 mutating=False,
                 needs_post_frame=False,
-                description="List folders and files inside a directory or shortcut ('bureau', 'documents', 'downloads', 'uv', or full path).",
+                description="List items in a folder or shortcut (bureau, documents, downloads, uv).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "path_or_shortcut": {"type": "STRING", "description": "Folder shortcut or full path (default 'desktop')."},
+                        "path_or_shortcut": {"type": "STRING"},
                         "limit": {"type": "INTEGER"},
                     },
                 },
@@ -502,7 +480,7 @@ class ToolRegistry:
                 domain="files",
                 mutating=False,
                 needs_post_frame=False,
-                description="List the most recently modified/opened files on the PC (optionally filtered by file_type like 'pdf').",
+                description="List recently modified/opened files (optional file_type filter).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -520,15 +498,11 @@ class ToolRegistry:
                 domain="apps",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "MANDATORY tool to launch ANY installed Windows application by spoken name or path "
-                    "(Start Menu shortcuts + aliases: 'opera', 'chrome', 'vs code', 'notion', 'anki', 'calculatrice', 'parametres', 'word', etc.). "
-                    "NEVER use for files/folders (use open_file_or_folder) or URLs/web search (use browser_action)."
-                ),
+                description="Launch installed Windows app by name or path (opera, chrome, vscode, notion, anki, word, etc.).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "app_name_or_path": {"type": "STRING", "description": "Spoken app name or executable path."},
+                        "app_name_or_path": {"type": "STRING"},
                         "args": {"type": "ARRAY", "items": {"type": "STRING"}},
                     },
                     "required": ["app_name_or_path"],
@@ -545,12 +519,7 @@ class ToolRegistry:
                 mutating=True,
                 read_only_actions=frozenset({"get_info", "inspect_pdf", "search_pdf"}),
                 needs_post_frame=True,
-                description=(
-                    "MANDATORY native controller for PDF/Word/document navigation WITHOUT blind clicking: "
-                    "goto_page (jumps directly via UIA page input or #page=N!), next_page, prev_page, first_page, "
-                    "last_page, scroll_down, scroll_up, zoom_in, zoom_out, zoom_reset, find_text, find_next, find_prev, "
-                    "inspect_pdf (TOC + page count), search_pdf (find exact page for a topic in <20ms), get_info."
-                ),
+                description="Native PDF/document navigation: goto_page, next/prev_page, scroll, zoom, find_text, inspect/search_pdf.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -575,11 +544,11 @@ class ToolRegistry:
                                 "get_info",
                             ],
                         },
-                        "page": {"type": "INTEGER", "description": "1-based target page number (for goto_page)."},
-                        "steps": {"type": "INTEGER", "description": "Number of pages/zoom/scroll steps (default 1)."},
-                        "query": {"type": "STRING", "description": "Search text (for find_text or search_pdf)."},
-                        "window_title": {"type": "STRING", "description": "Optional window title substring to focus first."},
-                        "pdf_path": {"type": "STRING", "description": "Optional local PDF path (for inspect_pdf/search_pdf/goto_page)."},
+                        "page": {"type": "INTEGER"},
+                        "steps": {"type": "INTEGER"},
+                        "query": {"type": "STRING"},
+                        "window_title": {"type": "STRING"},
+                        "pdf_path": {"type": "STRING"},
                     },
                     "required": ["action"],
                 },
@@ -596,11 +565,7 @@ class ToolRegistry:
                 domain="scroll",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "MANDATORY calibrated smooth scrolling tool for PDFs, web pages, code editors, and lists. "
-                    "Automatically focuses the target window, moves cursor inside its client area, sends proper "
-                    "Win32 WHEEL_DELTA smooth pulses (or PageDown/Up/Home/End), and verifies visual movement."
-                ),
+                description="Verified smooth scrolling for PDFs, web pages, and apps.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -608,13 +573,9 @@ class ToolRegistry:
                             "type": "STRING",
                             "enum": ["down", "up", "page_down", "page_up", "top", "bottom"],
                         },
-                        "amount": {
-                            "type": "STRING",
-                            "enum": ["small", "medium", "large"],
-                            "description": "Scroll distance: small (~9 lines), medium (~half screen), large (~full screen).",
-                        },
-                        "repeat": {"type": "INTEGER", "description": "Repeat count 1..10 (default 1)."},
-                        "title_substring": {"type": "STRING", "description": "Optional target window title to focus before scrolling."},
+                        "amount": {"type": "STRING", "enum": ["small", "medium", "large"]},
+                        "repeat": {"type": "INTEGER"},
+                        "title_substring": {"type": "STRING"},
                     },
                     "required": ["direction"],
                 },
@@ -631,12 +592,7 @@ class ToolRegistry:
                 mutating=True,
                 read_only_actions=frozenset({"get_current_tab", "list_tabs"}),
                 needs_post_frame=True,
-                description=(
-                    "MANDATORY native browser tool (Opera GX, Edge, Chrome, Firefox): search, open_url "
-                    "(automatically rescues off-screen browser onto primary monitor & brings it to foreground!), "
-                    "list_tabs, switch_tab (switches directly to any background tab by title via UIA!), "
-                    "new_tab, close_tab, next_tab, prev_tab, reopen_tab, back, forward, refresh, get_current_tab."
-                ),
+                description="Native browser control (Opera/Edge/Chrome): search, open_url, list_tabs, switch_tab, navigation.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -658,12 +614,12 @@ class ToolRegistry:
                                 "get_current_tab",
                             ],
                         },
-                        "query": {"type": "STRING", "description": "Search query (for 'search') OR tab title keywords (for 'switch_tab')."},
+                        "query": {"type": "STRING", "description": "Search query or tab title"},
                         "site": {
                             "type": "STRING",
                             "enum": ["google", "youtube", "wikipedia", "github", "maps", "scholar", "reddit", "amazon"],
                         },
-                        "url": {"type": "STRING", "description": "Target URL (for action='open_url')."},
+                        "url": {"type": "STRING"},
                     },
                     "required": ["action"],
                 },
@@ -677,7 +633,7 @@ class ToolRegistry:
                 domain="window",
                 mutating=False,
                 needs_post_frame=False,
-                description="List currently open Windows desktop windows with hwnd, title, process, minimized, and off_screen flags.",
+                description="List open windows (hwnd, title, process, minimized, off_screen).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -698,11 +654,7 @@ class ToolRegistry:
                 domain="window",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "Verified Win32 window control with automatic off-screen/phantom-monitor rescue & background-tab fallback: "
-                    "focus, bring_to_primary (forces a hidden/off-screen window like Opera GX back onto the main monitor!), "
-                    "minimize, maximize, restore, close, snap_left, snap_right, snap_top, snap_bottom, center."
-                ),
+                description="Win32 window control with off-screen rescue (focus, bring_to_primary, snap, minimize/maximize/close).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -722,7 +674,7 @@ class ToolRegistry:
                                 "center",
                             ],
                         },
-                        "title_substring": {"type": "STRING", "description": "Part of window title, app/process name (e.g. 'opera'), or browser tab title."},
+                        "title_substring": {"type": "STRING"},
                         "hwnd": {"type": "INTEGER"},
                     },
                     "required": ["action"],
@@ -738,17 +690,13 @@ class ToolRegistry:
                 domain="reasoning",
                 mutating=False,
                 needs_post_frame=False,
-                description=(
-                    "Deep reasoning & verification engine (gemini-4-hydrogen + high-res screenshot + live Google Search). "
-                    "Call this whenever the user asks a complex question (math, physics, code, explaining what is on screen, "
-                    "or up-to-date web facts) instead of guessing in fast voice mode!"
-                ),
+                description="Deep reasoning + on-demand high-res screen capture + web verification for complex/visual questions.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "question": {"type": "STRING", "description": "Precise question or task to analyze/verify."},
-                        "include_screen": {"type": "BOOLEAN", "description": "Attach a crisp high-res screenshot of the current screen (default true)."},
-                        "use_web_search": {"type": "BOOLEAN", "description": "Enable live Google Search verification (default true)."},
+                        "question": {"type": "STRING"},
+                        "include_screen": {"type": "BOOLEAN", "description": "Attach high-res screenshot (default true)"},
+                        "use_web_search": {"type": "BOOLEAN"},
                         "detail_level": {"type": "STRING", "enum": ["concise", "detailed"]},
                     },
                     "required": ["question"],
@@ -763,11 +711,7 @@ class ToolRegistry:
                 domain="reasoning",
                 mutating=False,
                 needs_post_frame=False,
-                description=(
-                    "Instant one-shot situational snapshot: active window, ALL open windows (flags any off_screen window!), "
-                    "ALL open browser tabs (Opera/Edge/Chrome), current PDF/page, volume, brightness. "
-                    "Call this whenever you are unsure which window/tab is open or where a window is located!"
-                ),
+                description="One-shot snapshot: active window, open/off-screen windows, browser tabs, PDF, volume, brightness.",
                 parameters={"type": "OBJECT", "properties": {}},
                 handler=lambda _a: get_workspace_context(self.docs),
             )
@@ -779,15 +723,12 @@ class ToolRegistry:
                 domain="document",
                 mutating=False,
                 needs_post_frame=False,
-                description=(
-                    "Extract exact clean text from a specific page of the currently opened (or given) PDF in <5ms "
-                    "via PyMuPDF so you can read, summarize, or solve exercises accurately without squinting at screenshots."
-                ),
+                description="Extract exact text from a PDF page via PyMuPDF.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "pdf_path": {"type": "STRING", "description": "Optional full path (defaults to last opened PDF)."},
-                        "page": {"type": "INTEGER", "description": "1-based page number (defaults to current opened page)."},
+                        "pdf_path": {"type": "STRING"},
+                        "page": {"type": "INTEGER"},
                     },
                 },
                 handler=lambda a: self.docs.read_pdf_page(**a),
@@ -801,15 +742,12 @@ class ToolRegistry:
                 domain="web_agent",
                 mutating=False,
                 needs_post_frame=False,
-                description=(
-                    "Cited real-time web research via Perplexity Sonar API (auto-falls back to Gemini Google Search "
-                    "if PERPLEXITY_API_KEY is not set). Ideal for current news, comparisons, docs, and verified facts."
-                ),
+                description="Cited real-time web research (Perplexity Sonar or free DuckDuckGo+Gemini fallback).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "query": {"type": "STRING", "description": "Web research question."},
-                        "mode": {"type": "STRING", "enum": ["fast", "deep"], "description": "fast=sonar, deep=sonar-pro."},
+                        "query": {"type": "STRING"},
+                        "mode": {"type": "STRING", "enum": ["fast", "deep"]},
                         "recency": {"type": "STRING", "enum": ["hour", "day", "week", "month", "year"]},
                     },
                     "required": ["query"],
@@ -824,15 +762,11 @@ class ToolRegistry:
                 domain="web_agent",
                 mutating=False,
                 needs_post_frame=False,
-                description=(
-                    "Extract clean Markdown content from ANY webpage URL (mode='scrape'), list site links (mode='map'), "
-                    "or web search (mode='search') via Firecrawl API — automatically falls back to local Playwright Chromium "
-                    "extraction for free when FIRECRAWL_API_KEY is not configured!"
-                ),
+                description="Extract webpage Markdown (scrape), site links (map), or search via Firecrawl/Playwright.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "url_or_query": {"type": "STRING", "description": "Target webpage URL (for scrape/map) or search query."},
+                        "url_or_query": {"type": "STRING"},
                         "mode": {"type": "STRING", "enum": ["scrape", "search", "map"]},
                         "max_chars": {"type": "INTEGER"},
                     },
@@ -849,11 +783,7 @@ class ToolRegistry:
                 mutating=True,
                 read_only_actions=frozenset({"read_page"}),
                 needs_post_frame=False,
-                description=(
-                    "Persistent Playwright Chromium browser automation in the background (never steals user's mouse!). "
-                    "Use to navigate websites (goto), read JS-rendered pages (read_page), click web buttons/links by text (click), "
-                    "fill web forms (fill), press keys (press_key), save page screenshots (screenshot), or close."
-                ),
+                description="Background Playwright Chromium automation (goto, read_page, click, fill, press_key, screenshot, close).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -861,11 +791,11 @@ class ToolRegistry:
                             "type": "STRING",
                             "enum": ["goto", "read_page", "click", "fill", "press_key", "screenshot", "close"],
                         },
-                        "url": {"type": "STRING", "description": "Target URL (for action='goto')."},
-                        "selector_or_text": {"type": "STRING", "description": "Visible button/link text, field label/placeholder, or CSS selector."},
-                        "text": {"type": "STRING", "description": "Text to type (for fill) or key name (for press_key)."},
-                        "submit": {"type": "BOOLEAN", "description": "Press Enter after filling (for fill)."},
-                        "headless": {"type": "BOOLEAN", "description": "Run headless in background (default true; set false to show browser window)."},
+                        "url": {"type": "STRING"},
+                        "selector_or_text": {"type": "STRING"},
+                        "text": {"type": "STRING"},
+                        "submit": {"type": "BOOLEAN"},
+                        "headless": {"type": "BOOLEAN"},
                         "wait_seconds": {"type": "NUMBER"},
                     },
                     "required": ["action"],
@@ -881,24 +811,16 @@ class ToolRegistry:
                 domain="ui_control",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "PREFERRED tool to click ANY button, tab, menu item, checkbox, switch, dropdown, or link by NAME "
-                    "(e.g. 'Enregistrer', 'Lecture', 'Paramètres', 'Nouveau', 'Accepter'). Uses native Windows COM "
-                    "IUIAutomation6 patterns (InvokePattern/TogglePattern/SelectionItemPattern) in <50ms WITHOUT blind coordinates!"
-                ),
+                description="Click any button, tab, menu, checkbox, or link by NAME via Windows UIA.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "name": {"type": "STRING", "description": "Spoken/visible label or partial name of the button/control."},
-                        "control_type": {
-                            "type": "STRING",
-                            "description": "Optional type hint: 'button', 'tab', 'checkbox', 'link', 'menuitem', 'edit', 'combobox', 'listitem'.",
-                        },
-                        "window_title": {"type": "STRING", "description": "Optional window title substring to focus first."},
+                        "name": {"type": "STRING"},
+                        "control_type": {"type": "STRING", "description": "button, tab, checkbox, link, menuitem, edit"},
+                        "window_title": {"type": "STRING"},
                         "action": {
                             "type": "STRING",
                             "enum": ["invoke", "click", "double_click", "right_click", "focus"],
-                            "description": "Default 'invoke' (uses native UIA Invoke/Toggle/Select pattern first).",
                         },
                     },
                     "required": ["name"],
@@ -913,18 +835,15 @@ class ToolRegistry:
                 domain="ui_control",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "PREFERRED tool to type text into a named input box, search bar, or text field inside an open app "
-                    "(e.g. field_name='Rechercher', text='algèbre', submit=True). Focuses natively via UIA and types French Unicode cleanly."
-                ),
+                description="Type text into a named input box or search bar via Windows UIA.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "field_name": {"type": "STRING", "description": "Visible label/placeholder of the input field (e.g. 'Rechercher', 'Adresse', 'Message')."},
-                        "text": {"type": "STRING", "description": "Exact text to type."},
-                        "submit": {"type": "BOOLEAN", "description": "Press Enter after typing (default false)."},
-                        "clear_first": {"type": "BOOLEAN", "description": "Select-all and replace existing text (default true)."},
-                        "window_title": {"type": "STRING", "description": "Optional window title substring to focus first."},
+                        "field_name": {"type": "STRING"},
+                        "text": {"type": "STRING"},
+                        "submit": {"type": "BOOLEAN"},
+                        "clear_first": {"type": "BOOLEAN"},
+                        "window_title": {"type": "STRING"},
                     },
                     "required": ["field_name", "text"],
                 },
@@ -938,16 +857,13 @@ class ToolRegistry:
                 domain="ui_control",
                 mutating=False,
                 needs_post_frame=False,
-                description=(
-                    "Fast (<60ms) semantic snapshot of all clickable buttons, tabs, fields, checkboxes, and links "
-                    "in the active or named window, returning exact name, type, and physical center [x, y]."
-                ),
+                description="List clickable UI controls (name, type, [x,y]) in the active or named window.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "window_title": {"type": "STRING", "description": "Optional target window title."},
-                        "filter_text": {"type": "STRING", "description": "Optional keyword filter."},
-                        "control_type": {"type": "STRING", "description": "Optional filter: 'button', 'edit', 'tab', 'checkbox', 'link', etc."},
+                        "window_title": {"type": "STRING"},
+                        "filter_text": {"type": "STRING"},
+                        "control_type": {"type": "STRING"},
                         "limit": {"type": "INTEGER"},
                     },
                 },
@@ -962,12 +878,12 @@ class ToolRegistry:
                 mutating=True,
                 read_only_actions=frozenset({"get"}),
                 needs_post_frame=False,
-                description="Read clipboard text, copy text to clipboard, copy current selection (Ctrl+C), or paste (Ctrl+V).",
+                description="Get/set clipboard, copy selection (Ctrl+C), or paste (Ctrl+V).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {"type": "STRING", "enum": ["get", "set", "copy_selection", "paste"]},
-                        "text": {"type": "STRING", "description": "Text to put into clipboard (for action='set')."},
+                        "text": {"type": "STRING"},
                     },
                     "required": ["action"],
                 },
@@ -982,14 +898,14 @@ class ToolRegistry:
                 mutating=True,
                 read_only_actions=frozenset({"list"}),
                 needs_post_frame=False,
-                description="Set, list, or cancel a non-blocking Windows timer/reminder with chime alert.",
+                description="Set, list, or cancel a Windows timer with chime.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {"type": "STRING", "enum": ["set", "list", "cancel"]},
                         "seconds": {"type": "INTEGER"},
                         "minutes": {"type": "NUMBER"},
-                        "label": {"type": "STRING", "description": "Short label for the timer (e.g. 'Pause révision')."},
+                        "label": {"type": "STRING"},
                     },
                     "required": ["action"],
                 },
@@ -1003,10 +919,7 @@ class ToolRegistry:
                 domain="productivity",
                 mutating=True,
                 needs_post_frame=False,
-                description=(
-                    "Instant Windows quick actions: lock_screen, show_desktop (Win+D), task_view (Win+Tab), or "
-                    "screenshot_to_desktop (supports region='full', 'active_window', 'left_sidebar', 'right_sidebar', 'left_half', 'right_half', 'top_half', 'bottom_half')."
-                ),
+                description="Quick Windows action: lock_screen, show_desktop, task_view, or screenshot_to_desktop.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -1026,7 +939,6 @@ class ToolRegistry:
                                 "top_half",
                                 "bottom_half",
                             ],
-                            "description": "Optional screen region for screenshot_to_desktop (default 'full').",
                         },
                     },
                     "required": ["action"],
@@ -1042,7 +954,7 @@ class ToolRegistry:
                 domain="gui",
                 mutating=False,
                 needs_post_frame=False,
-                description="Return physical monitor dimensions, active foreground window, and cursor position.",
+                description="Return monitor size, active window, and cursor position.",
                 parameters={"type": "OBJECT", "properties": {}},
                 handler=lambda _a: self.bridge.engine.get_screen_info(),
             )
@@ -1054,11 +966,7 @@ class ToolRegistry:
                 domain="gui",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "LAST-RESORT GUI mouse tool ONLY when click_ui_element cannot target a canvas/custom widget. "
-                    "ALWAYS call list_ui_controls first. NEVER use for named buttons (use click_ui_element), scrolling "
-                    "(use scroll_active_window), volume, brightness, media, browser tabs, PDF pages, or opening files/apps."
-                ),
+                description="LAST-RESORT raw mouse click/move/drag only if click_ui_element fails.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -1085,11 +993,7 @@ class ToolRegistry:
                 domain="gui",
                 mutating=True,
                 needs_post_frame=True,
-                description=(
-                    "LAST-RESORT keyboard tool ONLY to type text into a focused field or trigger an app-specific shortcut. "
-                    "FORBIDDEN for volume/media keys (use audio_control / media_control), scrolling (use scroll_active_window), "
-                    "browser tabs (use browser_action), or PDF pages (use document_action)."
-                ),
+                description="LAST-RESORT keyboard typing/shortcut (forbidden for volume/media/scroll/tabs/PDF).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -1111,7 +1015,7 @@ class ToolRegistry:
                 domain="gui",
                 mutating=True,
                 needs_post_frame=False,
-                description="Draw or clear visual highlights (box, circle, arrow, label) on the UpDive screen overlay.",
+                description="Draw or clear visual highlights on the UpDive overlay.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -1139,7 +1043,7 @@ class ToolRegistry:
                 domain="gui",
                 mutating=False,
                 needs_post_frame=False,
-                description="Wait briefly (0.1 to 10 seconds) for an application or dialog to finish loading.",
+                description="Wait briefly (0.1-10s) for an app or dialog.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {"seconds": {"type": "NUMBER"}},

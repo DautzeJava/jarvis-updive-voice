@@ -260,7 +260,7 @@ namespace JarvisLauncher
             EnableEchoGate = true;
             EnableChimes = true;
             EnablePcControl = true;
-            EnableScreenVision = true;
+            EnableScreenVision = false;
             ScreenFps = 0.5;
             EnableOverlay = true;
             ConfirmDestructive = true;
