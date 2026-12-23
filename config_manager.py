@@ -26,7 +26,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "min_speech_rms": 80,
     "hotkey": "ctrl+alt+v",
     "model": "gemini-4-live",
-    "voice": "Kore",
+    "voice": "fr-fr-assistant-2",
     "mic_index": None,
     "speaker_index": None,
     "enable_echo_gate": True,
@@ -69,7 +69,7 @@ def _clamp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     if not out.get("model"):
         out["model"] = "gemini-4-live"
     if not out.get("voice"):
-        out["voice"] = "Kore"
+        out["voice"] = "fr-fr-assistant-2"
     return out
 
 

@@ -152,12 +152,12 @@ class _UiaSession:
         self.uia: Any = None
 
     def __enter__(self) -> _UiaSession:
-        # Initialize COM cleanly on worker threads; ignore RPC_E_CHANGED_MODE (-2147417850) if already STA/MTA
-        self._hr_init = int(ctypes.windll.ole32.CoInitializeEx(None, 0))  # COINIT_MULTITHREADED
+        # Import comtypes first so it initializes COM cleanly on first load; then CoInitializeEx on worker threads
         import comtypes
         import comtypes.client
         from comtypes.gen import UIAutomationClient as uia
 
+        self._hr_init = int(ctypes.windll.ole32.CoInitializeEx(None, 0))  # COINIT_MULTITHREADED (ignores RPC_E_CHANGED_MODE)
         self.uia = uia
         try:
             auto = comtypes.client.CreateObject(uia.CUIAutomation8, interface=uia.IUIAutomation6)

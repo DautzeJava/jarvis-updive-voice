@@ -19,6 +19,7 @@ from tools.browser_window import browser_action, scroll_active_window, window_ac
 from tools.document_control import DocumentController
 from tools.guardrails import check_keyboard_policy
 from tools.productivity import clipboard_action, quick_pc_action, timer_alarm
+from tools.reasoning import deep_think_and_research, get_workspace_context
 from tools.system_control import (
     audio_control,
     brightness_control,
@@ -627,12 +628,13 @@ class ToolRegistry:
                 name="browser_action",
                 domain="browser",
                 mutating=True,
-                read_only_actions=frozenset({"get_current_tab"}),
+                read_only_actions=frozenset({"get_current_tab", "list_tabs"}),
                 needs_post_frame=True,
                 description=(
-                    "MANDATORY native browser tool (Opera GX, Edge, Chrome, Firefox): open_url, search "
-                    "(Google/YouTube/Wikipedia/GitHub/Maps/Scholar/Reddit/Amazon), new_tab, close_tab, next_tab, "
-                    "prev_tab, reopen_tab, back, forward, refresh, get_current_tab."
+                    "MANDATORY native browser tool (Opera GX, Edge, Chrome, Firefox): search, open_url "
+                    "(automatically rescues off-screen browser onto primary monitor & brings it to foreground!), "
+                    "list_tabs, switch_tab (switches directly to any background tab by title via UIA!), "
+                    "new_tab, close_tab, next_tab, prev_tab, reopen_tab, back, forward, refresh, get_current_tab."
                 ),
                 parameters={
                     "type": "OBJECT",
@@ -642,6 +644,8 @@ class ToolRegistry:
                             "enum": [
                                 "search",
                                 "open_url",
+                                "list_tabs",
+                                "switch_tab",
                                 "new_tab",
                                 "close_tab",
                                 "next_tab",
@@ -653,7 +657,7 @@ class ToolRegistry:
                                 "get_current_tab",
                             ],
                         },
-                        "query": {"type": "STRING", "description": "Search query (for action='search')."},
+                        "query": {"type": "STRING", "description": "Search query (for 'search') OR tab title keywords (for 'switch_tab')."},
                         "site": {
                             "type": "STRING",
                             "enum": ["google", "youtube", "wikipedia", "github", "maps", "scholar", "reddit", "amazon"],
@@ -672,7 +676,7 @@ class ToolRegistry:
                 domain="window",
                 mutating=False,
                 needs_post_frame=False,
-                description="List currently open Windows desktop windows with hwnd, title, process, and bounds.",
+                description="List currently open Windows desktop windows with hwnd, title, process, minimized, and off_screen flags.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -694,8 +698,9 @@ class ToolRegistry:
                 mutating=True,
                 needs_post_frame=True,
                 description=(
-                    "Verified Win32 window management: focus, minimize, maximize, restore, close, "
-                    "snap_left, snap_right, snap_top, snap_bottom, center (pixel-perfect DWM tiling)."
+                    "Verified Win32 window control with automatic off-screen/phantom-monitor rescue & background-tab fallback: "
+                    "focus, bring_to_primary (forces a hidden/off-screen window like Opera GX back onto the main monitor!), "
+                    "minimize, maximize, restore, close, snap_left, snap_right, snap_top, snap_bottom, center."
                 ),
                 parameters={
                     "type": "OBJECT",
@@ -704,6 +709,7 @@ class ToolRegistry:
                             "type": "STRING",
                             "enum": [
                                 "focus",
+                                "bring_to_primary",
                                 "minimize",
                                 "maximize",
                                 "restore",
@@ -715,12 +721,75 @@ class ToolRegistry:
                                 "center",
                             ],
                         },
-                        "title_substring": {"type": "STRING", "description": "Part of window title or process name."},
+                        "title_substring": {"type": "STRING", "description": "Part of window title, app/process name (e.g. 'opera'), or browser tab title."},
                         "hwnd": {"type": "INTEGER"},
                     },
                     "required": ["action"],
                 },
                 handler=lambda a: window_action(**a),
+            )
+        )
+
+        # --- 4b. Deep Reasoning, Screen Analysis, PDF Reading & Workspace Orientation ---
+        self.register(
+            ToolSpec(
+                name="deep_think_and_research",
+                domain="reasoning",
+                mutating=False,
+                needs_post_frame=False,
+                description=(
+                    "Deep reasoning & verification engine (gemini-4-hydrogen + high-res screenshot + live Google Search). "
+                    "Call this whenever the user asks a complex question (math, physics, code, explaining what is on screen, "
+                    "or up-to-date web facts) instead of guessing in fast voice mode!"
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "question": {"type": "STRING", "description": "Precise question or task to analyze/verify."},
+                        "include_screen": {"type": "BOOLEAN", "description": "Attach a crisp high-res screenshot of the current screen (default true)."},
+                        "use_web_search": {"type": "BOOLEAN", "description": "Enable live Google Search verification (default true)."},
+                        "detail_level": {"type": "STRING", "enum": ["concise", "detailed"]},
+                    },
+                    "required": ["question"],
+                },
+                handler=lambda a: deep_think_and_research(**a),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="get_workspace_context",
+                domain="reasoning",
+                mutating=False,
+                needs_post_frame=False,
+                description=(
+                    "Instant one-shot situational snapshot: active window, ALL open windows (flags any off_screen window!), "
+                    "ALL open browser tabs (Opera/Edge/Chrome), current PDF/page, volume, brightness. "
+                    "Call this whenever you are unsure which window/tab is open or where a window is located!"
+                ),
+                parameters={"type": "OBJECT", "properties": {}},
+                handler=lambda _a: get_workspace_context(self.docs),
+            )
+        )
+
+        self.register(
+            ToolSpec(
+                name="read_pdf_page",
+                domain="document",
+                mutating=False,
+                needs_post_frame=False,
+                description=(
+                    "Extract exact clean text from a specific page of the currently opened (or given) PDF in <5ms "
+                    "via PyMuPDF so you can read, summarize, or solve exercises accurately without squinting at screenshots."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "pdf_path": {"type": "STRING", "description": "Optional full path (defaults to last opened PDF)."},
+                        "page": {"type": "INTEGER", "description": "1-based page number (defaults to current opened page)."},
+                    },
+                },
+                handler=lambda a: self.docs.read_pdf_page(**a),
             )
         )
 
@@ -853,14 +922,31 @@ class ToolRegistry:
                 domain="productivity",
                 mutating=True,
                 needs_post_frame=False,
-                description="Instant Windows quick actions: lock_screen, show_desktop (Win+D), task_view (Win+Tab), or screenshot_to_desktop.",
+                description=(
+                    "Instant Windows quick actions: lock_screen, show_desktop (Win+D), task_view (Win+Tab), or "
+                    "screenshot_to_desktop (supports region='full', 'active_window', 'left_sidebar', 'right_sidebar', 'left_half', 'right_half', 'top_half', 'bottom_half')."
+                ),
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {
                             "type": "STRING",
                             "enum": ["lock_screen", "show_desktop", "task_view", "screenshot_to_desktop"],
-                        }
+                        },
+                        "region": {
+                            "type": "STRING",
+                            "enum": [
+                                "full",
+                                "active_window",
+                                "left_sidebar",
+                                "right_sidebar",
+                                "left_half",
+                                "right_half",
+                                "top_half",
+                                "bottom_half",
+                            ],
+                            "description": "Optional screen region for screenshot_to_desktop (default 'full').",
+                        },
                     },
                     "required": ["action"],
                 },

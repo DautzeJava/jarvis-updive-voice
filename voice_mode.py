@@ -29,6 +29,7 @@ import time
 from typing import Any
 
 import numpy as np
+from scipy.signal import lfilter
 import sounddevice as sd
 from google import genai
 from google.genai import types
@@ -49,7 +50,7 @@ CHUNK_SAMPLES = 1280  # 80 ms chunks
 
 DEFAULT_WAKE_WORD = "hey_jarvis"
 DEFAULT_LIVE_MODEL = "gemini-4-live"
-DEFAULT_VOICE = "Kore"
+DEFAULT_VOICE = "fr-fr-assistant-2"
 DEFAULT_HOTKEY = "ctrl+alt+v"
 DEFAULT_STOP_HOTKEY = "esc"
 
@@ -155,6 +156,7 @@ class JarvisLiveAssistant:
         self._is_speaking = False
         self._mute_mic_until: float = 0.0
         self._speaker_rms: float = 0.0
+        self._lp_zi = np.zeros(1, dtype=np.float32)  # C-level 1-pole warmth filter state
 
         self._wake_event = threading.Event()
         self._standby_requested = threading.Event()
@@ -331,10 +333,16 @@ class JarvisLiveAssistant:
                     self._extend_mic_mute(0.35)
 
         if chunk is not None:
-            samples = np.frombuffer(chunk, dtype=np.int16)
+            raw = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+            # Fast C-level 1-pole warmth / de-harshing filter (0.02ms, softens sharp sibilants, 0.90x headroom)
+            alpha = 0.74
+            filtered, self._lp_zi = lfilter([alpha], [1.0, -(1.0 - alpha)], raw, zi=self._lp_zi)
+            filtered = filtered * 0.90
+            samples = np.clip(filtered, -32768.0, 32767.0).astype(np.int16)
             outdata[:] = samples.reshape(-1, 1)
-            self._speaker_rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
+            self._speaker_rms = float(np.sqrt(np.mean(filtered * filtered)))
         else:
+            self._lp_zi.fill(0.0)
             outdata.fill(0)
 
     def _build_system_instruction(self) -> str:
@@ -363,29 +371,31 @@ class JarvisLiveAssistant:
                 f"{standby_rule}"
             )
         return (
-            f"Tu es Jarvis, un assistant vocal ultra-rapide et 100% honnête sur Windows connecté à {engine_label}.\n"
+            f"Tu es Jarvis, un assistant vocal calme, posé, fiable et 100% honnête sur Windows connecté à {engine_label}.\n"
             f"Écran principal : {primary['width']}x{primary['height']} (vidéo redimensionnée à 1024px).\n\n"
+            "STYLE VOCAL IMPÉRATIF (POSÉ & CONCIS) :\n"
+            "- Parle d'un ton calme, posé, naturel et sobre — jamais excité, jamais emphatique, zéro bavardage inutile.\n"
+            "- Réponds en UNE seule phrase courte (12 à 18 mots max) sauf si l'utilisateur demande explicitement une explication détaillée.\n\n"
             "RÈGLE ABSOLUE ANTI-HALLUCINATION :\n"
-            "- Ne dis JAMAIS que tu as fait une action sans avoir RÉELLEMENT appelé l'outil natif correspondant et reçu ok=true.\n"
-            "- Annonce TOUJOURS les valeurs exactes retournées (volume_after, brightness_after, page_opened, matched_name). "
-            "Si ok=false, ambiguous=true ou verified=false, dis-le HONNÊTEMENT.\n\n"
-            "ROUTAGE DIRECT (APIs NATIVES D'ABORD — FLUIDITÉ MAXIMALE) :\n"
-            "- Cliquer un bouton, onglet, case, menu ou lien par NOM -> click_ui_element(name=..., control_type=..., window_title=...)\n"
+            "- Ne dis JAMAIS que tu as fait ou que tu affiches une action sans avoir RÉELLEMENT appelé l'outil correspondant et reçu ok=true.\n"
+            "- Annonce TOUJOURS les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name). "
+            "Si ok=false, ambiguous=true ou verified=false, dis-le sobrement.\n\n"
+            "ROUTAGE DIRECT (APIs NATIVES D'ABORD) :\n"
+            "- Question complexe, calcul, exercice sur l'écran ou fait web à vérifier -> deep_think_and_research(question=..., include_screen=True, use_web_search=True)\n"
+            "- Savoir ce qui est ouvert, voir les onglets ou repérer une fenêtre hors-écran -> get_workspace_context()\n"
+            "- Lire exactement le texte d'une page PDF sans deviner -> read_pdf_page(page=N)\n"
+            "- Afficher/ramener une fenêtre ou un onglet caché devant (y compris Opera hors-écran) -> window_action(action='bring_to_primary'/'focus', title_substring=...) ou browser_action(action='switch_tab', query=...)\n"
+            "- Cliquer un bouton, onglet, case, menu ou lien par NOM -> click_ui_element(name=...)\n"
             "- Remplir un champ texte / barre de recherche par NOM -> type_into_field(field_name=..., text=..., submit=True/False)\n"
-            "- Voir tous les boutons/champs cliquables d'une fenêtre -> list_ui_controls(window_title=..., filter_text=...)\n"
-            "- Son / Volume / Muet (PC ou app précise) -> audio_control(action='set'/'change'/'mute'/'unmute'/'get', app_name=...)\n"
-            "- Luminosité écran -> brightness_control | Musique/Vidéo -> media_control | Batterie/Heure -> system_status\n"
-            "- Ouvrir un fichier, dossier ou PDF à une page précise -> open_file_or_folder(query_or_path=..., page=N ou search_in_pdf='sujet') EN UN SEUL APPEL !\n"
-            "- Chercher des fichiers / contenu dossier / récents -> search_files / list_directory / get_recent_files\n"
-            "- Lancer une application -> launch_app(app_name_or_path=...)\n"
-            "- PDF/document déjà ouvert (aller page N, chercher dans PDF, page suivante/précédente, zoom, Ctrl+F) -> document_action\n"
-            "- Scroller une fenêtre (PDF, site web, code) -> scroll_active_window\n"
-            "- Navigateur (Google/YouTube/Wikipedia/URL/onglets) -> browser_action\n"
-            "- Fenêtres (focus, minimiser, maximiser, fermer, snap_left, snap_right) -> list_windows / window_action\n"
-            "- Presse-papiers -> clipboard_action | Minuteur -> timer_alarm | Verrouiller/Bureau/Capture -> quick_pc_action\n"
+            "- Voir les contrôles cliquables -> list_ui_controls()\n"
+            "- Son / Volume / Muet (PC ou app) -> audio_control | Luminosité -> brightness_control | Médias -> media_control | État -> system_status\n"
+            "- Ouvrir un fichier, dossier ou PDF à une page N -> open_file_or_folder(query_or_path=..., page=N ou search_in_pdf='sujet')\n"
+            "- Chercher fichiers / dossier / récents -> search_files / list_directory / get_recent_files | Lancer une app -> launch_app\n"
+            "- PDF déjà ouvert (aller page N, zoom, Ctrl+F) -> document_action | Scroller -> scroll_active_window\n"
+            "- Navigateur (Google/YouTube/URL/onglets) -> browser_action | Fenêtres -> list_windows / window_action\n"
+            "- Presse-papiers -> clipboard_action | Minuteur -> timer_alarm | Capture zone/écran ou verrouiller -> quick_pc_action\n"
             "- Dernier recours uniquement -> mouse_action / keyboard_action\n\n"
             "CONDUITE :\n"
-            "- Réponds en français naturel, direct et concis (1 à 2 phrases courtes à l'oral).\n"
             f"{confirm_rule}\n"
             f"{standby_rule}"
         )
@@ -450,9 +460,10 @@ class JarvisLiveAssistant:
                 config_kwargs: dict[str, Any] = {
                     "response_modalities": [types.Modality.AUDIO],
                     "speech_config": types.SpeechConfig(
+                        language_code="fr-FR",
                         voice_config=types.VoiceConfig(
                             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice)
-                        )
+                        ),
                     ),
                     "input_audio_transcription": types.AudioTranscriptionConfig(),
                     "output_audio_transcription": types.AudioTranscriptionConfig(),

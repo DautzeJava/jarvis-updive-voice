@@ -85,11 +85,19 @@ EXTENDED_VKS = {
 SW_MINIMIZE = 6
 SW_MAXIMIZE = 3
 SW_RESTORE = 9
+SW_SHOW = 5
 WM_CLOSE = 0x0010
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+MONITOR_DEFAULTTOPRIMARY = 1
 MONITOR_DEFAULTTONEAREST = 2
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
+ASFW_ANY = 0xFFFFFFFF
+HWND_TOPMOST = wintypes.HWND(-1)
+HWND_NOTOPMOST = wintypes.HWND(-2)
 
 
 class RECT(ctypes.Structure):
@@ -159,12 +167,170 @@ class INPUT(ctypes.Structure):
     ]
 
 
+# Dedicated strictly-typed x64 Win32 DLL handles (critical: untyped HWND(-1) fails on 64-bit Python!)
+_U32: Any = None
+_K32: Any = None
+
+
 def _user32() -> Any:
-    return ctypes.windll.user32
+    global _U32
+    if _U32 is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.IsWindow.argtypes = [wintypes.HWND]
+        u.IsWindow.restype = wintypes.BOOL
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.IsIconic.restype = wintypes.BOOL
+        u.IsZoomed.argtypes = [wintypes.HWND]
+        u.IsZoomed.restype = wintypes.BOOL
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.restype = wintypes.BOOL
+        u.BringWindowToTop.argtypes = [wintypes.HWND]
+        u.BringWindowToTop.restype = wintypes.BOOL
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        u.AttachThreadInput.restype = wintypes.BOOL
+        u.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        u.AllowSetForegroundWindow.restype = wintypes.BOOL
+        u.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+        u.SwitchToThisWindow.restype = None
+        u.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u.SetWindowPos.restype = wintypes.BOOL
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        u.GetWindowRect.restype = wintypes.BOOL
+        u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        u.GetClientRect.restype = wintypes.BOOL
+        u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
+        u.ClientToScreen.restype = wintypes.BOOL
+        u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u.MonitorFromWindow.restype = wintypes.HMONITOR
+        u.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+        u.MonitorFromPoint.restype = wintypes.HMONITOR
+        u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+        u.GetMonitorInfoW.restype = wintypes.BOOL
+        u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u.GetWindowTextLengthW.restype = ctypes.c_int
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowTextW.restype = ctypes.c_int
+        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.PostMessageW.restype = wintypes.BOOL
+        u.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        u.SetCursorPos.restype = wintypes.BOOL
+        _U32 = u
+    return _U32
+
+
+def _kernel32() -> Any:
+    global _K32
+    if _K32 is None:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetCurrentThreadId.argtypes = []
+        k.GetCurrentThreadId.restype = wintypes.DWORD
+        _K32 = k
+    return _K32
 
 
 def _dwmapi() -> Any:
     return ctypes.windll.dwmapi
+
+
+def get_primary_work_area() -> dict[str, int]:
+    """Return physical pixel work area (excluding taskbar) of the Windows primary monitor."""
+    if os.name == "nt":
+        u32 = _user32()
+        hmon = u32.MonitorFromPoint(POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if hmon and u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            w = mi.rcWork
+            return {
+                "left": int(w.left),
+                "top": int(w.top),
+                "right": int(w.right),
+                "bottom": int(w.bottom),
+                "width": int(w.right - w.left),
+                "height": int(w.bottom - w.top),
+            }
+    return {"left": 0, "top": 0, "right": 1920, "bottom": 1040, "width": 1920, "height": 1040}
+
+
+def is_window_offscreen(hwnd: int) -> bool:
+    """Return True if a non-minimized window sits mostly outside all active monitor bounds (phantom monitor)."""
+    if not hwnd or os.name != "nt":
+        return False
+    u32 = _user32()
+    if not u32.IsWindow(hwnd) or u32.IsIconic(hwnd):
+        return False
+    rect = RECT()
+    if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    ww = rect.right - rect.left
+    wh = rect.bottom - rect.top
+    if ww <= 0 or wh <= 0:
+        return True
+    try:
+        with mss.mss() as sct:
+            monitors = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
+            visible_area = 0
+            for m in monitors:
+                ml, mt = m["left"], m["top"]
+                mr, mb = ml + m["width"], mt + m["height"]
+                ix = max(0, min(rect.right, mr) - max(rect.left, ml))
+                iy = max(0, min(rect.bottom, mb) - max(rect.top, mt))
+                visible_area += ix * iy
+            return (visible_area / float(ww * wh)) < 0.25
+    except Exception:
+        return False
+
+
+def rescue_window_to_primary_monitor(hwnd: int, maximize: bool = False) -> bool:
+    """Move a window cleanly onto the primary monitor's work area (fixes phantom/disconnected monitor bug!)."""
+    if not hwnd or os.name != "nt":
+        return False
+    u32 = _user32()
+    if not u32.IsWindow(hwnd):
+        return False
+    if u32.IsIconic(hwnd) or u32.IsZoomed(hwnd):
+        u32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.05)
+
+    work = get_primary_work_area()
+    rect = RECT()
+    u32.GetWindowRect(hwnd, ctypes.byref(rect))
+    cur_w = max(640, min(rect.right - rect.left, work["width"]))
+    cur_h = max(480, min(rect.bottom - rect.top, work["height"]))
+    new_x = work["left"] + max(0, (work["width"] - cur_w) // 2)
+    new_y = work["top"] + max(0, (work["height"] - cur_h) // 2)
+
+    ok = bool(
+        u32.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            new_x,
+            new_y,
+            cur_w,
+            cur_h,
+            SWP_SHOWWINDOW,
+        )
+    )
+    u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+    if maximize:
+        u32.ShowWindow(hwnd, SW_MAXIMIZE)
+    return ok
 
 
 def send_inputs(events: list[INPUT]) -> int:
@@ -339,6 +505,7 @@ def enumerate_windows(include_minimized: bool = False) -> list[dict[str, Any]]:
                 pass
         rect = RECT()
         u32.GetWindowRect(hwnd, ctypes.byref(rect))
+        off_scr = False if is_min else is_window_offscreen(hwnd)
         windows.append(
             {
                 "hwnd": int(hwnd),
@@ -346,6 +513,7 @@ def enumerate_windows(include_minimized: bool = False) -> list[dict[str, Any]]:
                 "process": proc_name,
                 "minimized": is_min,
                 "maximized": bool(u32.IsZoomed(hwnd)),
+                "off_screen": off_scr,
                 "rect": {
                     "left": rect.left,
                     "top": rect.top,
@@ -360,25 +528,41 @@ def enumerate_windows(include_minimized: bool = False) -> list[dict[str, Any]]:
     return windows
 
 
-def focus_window_safe(hwnd: int) -> bool:
-    """Focus a window reliably via AttachThreadInput without accidentally triggering Alt menus."""
+def focus_window_safe(hwnd: int, ensure_on_screen: bool = True) -> bool:
+    """Unstoppable 6-tier Windows 11 foreground focus + automatic off-screen/phantom-monitor rescue.
+
+    Works reliably even from hidden CreateNoWindow=True background daemons despite SPI_GETFOREGROUNDLOCKTIMEOUT!
+    """
     if not hwnd or os.name != "nt":
         return False
     u32 = _user32()
-    k32 = ctypes.windll.kernel32
+    k32 = _kernel32()
     if not u32.IsWindow(hwnd):
         return False
+
+    # Tier 1: Restore if minimized, and rescue onto primary monitor if stranded on a disconnected screen!
     if u32.IsIconic(hwnd):
         u32.ShowWindow(hwnd, SW_RESTORE)
         time.sleep(0.06)
-    if int(u32.GetForegroundWindow()) == hwnd:
-        return True
+    else:
+        u32.ShowWindow(hwnd, SW_SHOW)
 
+    if ensure_on_screen and is_window_offscreen(hwnd):
+        rescue_window_to_primary_monitor(hwnd)
+        time.sleep(0.05)
+
+    # Tier 2: Direct AllowSetForegroundWindow + SetForegroundWindow
+    try:
+        u32.AllowSetForegroundWindow(ASFW_ANY)
+    except Exception:
+        pass
     u32.SetForegroundWindow(hwnd)
-    if int(u32.GetForegroundWindow()) == hwnd:
+    time.sleep(0.03)
+    if int(u32.GetForegroundWindow() or 0) == hwnd:
         return True
 
-    fg_hwnd = int(u32.GetForegroundWindow())
+    # Tier 3: AttachThreadInput (current + foreground + target) -> BringWindowToTop + SetForegroundWindow
+    fg_hwnd = int(u32.GetForegroundWindow() or 0)
     cur_tid = int(k32.GetCurrentThreadId())
     fg_tid = int(u32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
     tgt_tid = int(u32.GetWindowThreadProcessId(hwnd, None))
@@ -398,14 +582,27 @@ def focus_window_safe(hwnd: int) -> bool:
         if attached_fg:
             u32.AttachThreadInput(cur_tid, fg_tid, False)
 
-    if int(u32.GetForegroundWindow()) == hwnd:
+    time.sleep(0.035)
+    if int(u32.GetForegroundWindow() or 0) == hwnd:
         return True
 
-    # Last-resort Alt tap + immediate Escape so menus never stay focused
+    # Tier 4: Properly-typed 64-bit HWND_TOPMOST -> HWND_NOTOPMOST Z-order pop + SwitchToThisWindow
+    u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+    u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+    try:
+        u32.SwitchToThisWindow(hwnd, True)
+    except Exception:
+        pass
+    u32.SetForegroundWindow(hwnd)
+    time.sleep(0.04)
+    if int(u32.GetForegroundWindow() or 0) == hwnd:
+        return True
+
+    # Tier 5: Last-resort Alt key unlock + immediate SetForegroundWindow + Escape to avoid menu trap
     send_vk(VK_MENU, count=1, delay=0)
     u32.SetForegroundWindow(hwnd)
-    time.sleep(0.05)
-    return int(u32.GetForegroundWindow()) == hwnd
+    time.sleep(0.04)
+    return int(u32.GetForegroundWindow() or 0) == hwnd
 
 
 def get_client_center_screen(hwnd: int, y_ratio: float = 0.55) -> tuple[int, int] | None:

@@ -21,6 +21,12 @@ Write-Host "[1/3] Generating Jarvis icon..."
 & $PythonExe $IconScript
 
 Write-Host "[2/3] Compiling native Windows executable -> $OutExe"
+$runningJarvis = Get-Process -Name "Jarvis" -ErrorAction SilentlyContinue
+if ($runningJarvis) {
+    Write-Host "      Stopping running Jarvis.exe before updating..."
+    $runningJarvis | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+}
 $OutParent = Split-Path -Parent $OutExe
 if ($OutParent -and -not (Test-Path $OutParent)) {
     New-Item -ItemType Directory -Force -Path $OutParent | Out-Null

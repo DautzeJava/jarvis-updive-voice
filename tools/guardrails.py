@@ -87,8 +87,9 @@ DOMAIN_CLAIM_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\b("
         r"j'ai (?:ouvert|lancé|fermé|cliqué|tapé|écrit|affiché|minimisé|maximisé|effectué|fait)|"
         r"je viens (?:de |d')(?:ouvrir|lancer|fermer|cliquer|taper|écrire|afficher)|"
-        r"c'est (?:ouvert|lancé|fermé|fait)|"
-        r"voilà[, ]+(?:j'ai|c'est)"
+        r"je (?:t'affiche|bascule sur|passe sur|mets au premier plan|ramène la fenêtre)|"
+        r"c'est (?:ouvert|lancé|fermé|fait|affiché)|"
+        r"voilà[, ]+(?:j'ai|c'est|la page est)"
         r")\b",
         flags=re.IGNORECASE,
     ),

@@ -134,8 +134,8 @@ def timer_alarm(
     return {"ok": False, "verified": False, "error": f"Action minuteur inconnue : '{act}'"}
 
 
-def quick_pc_action(action: str) -> dict[str, Any]:
-    """Instant native Windows quick actions (lock_screen, show_desktop, screenshot_to_desktop)."""
+def quick_pc_action(action: str, region: str = "full") -> dict[str, Any]:
+    """Instant native Windows quick actions (lock_screen, show_desktop, task_view, screenshot_to_desktop with region!)."""
     act = (action or "").strip().lower()
     if act == "lock_screen":
         if os.name != "nt":
@@ -144,7 +144,6 @@ def quick_pc_action(action: str) -> dict[str, Any]:
         return {"ok": ok, "verified": ok, "action": "lock_screen"}
 
     if act == "show_desktop":
-        # Win+D via SendInput (VK_LWIN = 0x5B)
         from tools.win32_input import send_chord
 
         send_chord([0x5B, ord("D")])
@@ -153,20 +152,59 @@ def quick_pc_action(action: str) -> dict[str, Any]:
     if act == "task_view":
         from tools.win32_input import send_chord
 
-        send_chord([0x5B, 0x09])  # Win+Tab
+        send_chord([0x5B, 0x09])
         return {"ok": True, "verified": True, "action": "task_view"}
 
     if act == "screenshot_to_desktop":
         try:
+            from tools.win32_input import RECT, _user32, get_foreground_window_info
+
+            reg = (region or "full").strip().lower()
             desktop = Path.home() / "Desktop"
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            out_path = desktop / f"Capture_Jarvis_{ts}.png"
+            out_path = desktop / f"Capture_Jarvis_{reg}_{ts}.png"
             with mss.mss() as sct:
                 idx = 1 if len(sct.monitors) > 1 else 0
-                shot = sct.grab(sct.monitors[idx])
+                mon = dict(sct.monitors[idx])
+                box = dict(mon)
+                if reg == "active_window":
+                    fg = get_foreground_window_info()
+                    hwnd = int(fg.get("hwnd") or 0)
+                    if hwnd:
+                        r = RECT()
+                        if _user32().GetWindowRect(hwnd, ctypes.byref(r)):
+                            w, h = r.right - r.left, r.bottom - r.top
+                            if w > 40 and h > 40:
+                                box = {"left": r.left, "top": r.top, "width": w, "height": h}
+                elif reg == "left_sidebar":
+                    box["width"] = max(200, int(mon["width"] * 0.25))
+                elif reg == "right_sidebar":
+                    w = max(200, int(mon["width"] * 0.25))
+                    box["left"] = mon["left"] + mon["width"] - w
+                    box["width"] = w
+                elif reg == "left_half":
+                    box["width"] = mon["width"] // 2
+                elif reg == "right_half":
+                    w = mon["width"] // 2
+                    box["left"] = mon["left"] + w
+                    box["width"] = mon["width"] - w
+                elif reg == "top_half":
+                    box["height"] = mon["height"] // 2
+                elif reg == "bottom_half":
+                    h = mon["height"] // 2
+                    box["top"] = mon["top"] + h
+                    box["height"] = mon["height"] - h
+
+                shot = sct.grab(box)
                 img = PILImage.frombytes("RGB", shot.size, shot.rgb)
                 img.save(str(out_path), format="PNG")
-            return {"ok": True, "verified": out_path.is_file(), "path": str(out_path)}
+            return {
+                "ok": True,
+                "verified": out_path.is_file(),
+                "region": reg,
+                "size": f"{box['width']}x{box['height']}",
+                "path": str(out_path),
+            }
         except Exception as exc:
             return {"ok": False, "verified": False, "error": str(exc)}
 

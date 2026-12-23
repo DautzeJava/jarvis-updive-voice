@@ -17,9 +17,11 @@ from google.genai import types
 
 from config_manager import load_config, save_config
 from file_navigator import _path_is_under
+from tools.browser_window import list_browser_tabs
 from tools.document_control import DocumentController, _resolve_default_pdf_viewer
 from tools.guardrails import TurnActionGuard
 from tools.productivity import clipboard_action, timer_alarm
+from tools.reasoning import deep_think_and_research, get_workspace_context
 from tools.system_control import audio_control, brightness_control, system_status
 from tools.ui_control import list_ui_controls
 from tools.win32_input import INPUT, enumerate_windows
@@ -60,6 +62,7 @@ def test_registry_and_blocking_schemas() -> None:
     assert len(names) == len(set(names)), "Duplicate tool names!"
     assert "click_ui_element" in names and "type_into_field" in names and "list_ui_controls" in names
     assert "clipboard_action" in names and "timer_alarm" in names and "quick_pc_action" in names
+    assert "deep_think_and_research" in names and "get_workspace_context" in names and "read_pdf_page" in names
     for d in decls:
         assert d.behavior == types.Behavior.BLOCKING, f"{d.name} is NOT BLOCKING!"
 
@@ -98,6 +101,10 @@ def test_turn_action_guard_and_standby_net() -> None:
     g = TurnActionGuard()
     g.record_outcome("click_ui_element", "ui_control", mutating=True, result={"ok": True, "verified": True})
     assert g.evaluate_turn("J'ai cliqué sur Enregistrer.") is None
+
+    # Present-tense fake display claim (caught from real jarvis.log!)
+    g = TurnActionGuard()
+    assert g.evaluate_turn("Je t'affiche les résultats de recherche à l'écran.") is not None
 
     # Standby speech safety net
     assert STANDBY_SPEECH_REGEX.search("Au revoir ! Je me remets en veille.")
@@ -167,12 +174,19 @@ def test_native_audio_brightness_and_pdf() -> None:
     dc = DocumentController()
     info = dc.inspect_pdf(str(sample_pdf))
     sr = dc.search_pdf(str(sample_pdf), "de")
-    assert info["ok"] and sr["ok"]
+    pg1 = dc.read_pdf_page(str(sample_pdf), page=1)
+    assert info["ok"] and sr["ok"] and pg1["ok"] and len(pg1["text"]) > 10
     assert _path_is_under(r"c:\users\studi\desktop\uv\math", r"c:\users\studi\desktop\uv")
     assert not _path_is_under(r"c:\users\studi\desktop\uv_backup\math", r"c:\users\studi\desktop\uv")
+
+    ctx = get_workspace_context(dc)
+    assert ctx["ok"] and "open_windows" in ctx and "browser_tabs" in ctx
+    think = deep_think_and_research("Combien font 17 multiplié par 23 ? Réponds uniquement le nombre.", include_screen=False, use_web_search=False)
+    assert think["ok"] and "391" in think["answer"], f"Unexpected reasoning result: {think}"
     print(
         f"[PASS] Core Audio (orig={orig_vol}%), Brightness ({bri['brightness_percent']}%), "
-        f"PDF ({viewer_name}, search={sr['elapsed_ms']}ms) verified."
+        f"PDF ({viewer_name}, search={sr['elapsed_ms']}ms, read_page=OK), "
+        f"WorkspaceContext ({len(ctx['browser_tabs'])} browser tabs), DeepThink ({think['model']} -> {think['answer'].strip()})."
     )
 
 
@@ -185,9 +199,10 @@ async def test_gemini_live_full_config() -> None:
     cfg = types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
+            language_code="fr-FR",
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=DEFAULT_VOICE)
-            )
+            ),
         ),
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),

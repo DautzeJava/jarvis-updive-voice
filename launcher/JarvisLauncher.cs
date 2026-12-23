@@ -251,7 +251,7 @@ namespace JarvisLauncher
             MinSpeechRms = 80;
             Hotkey = "ctrl+alt+v";
             Model = "gemini-4-live";
-            Voice = "Kore";
+            Voice = "fr-fr-assistant-2";
             MicIndex = null;
             SpeakerIndex = null;
             EnableEchoGate = true;
@@ -280,7 +280,7 @@ namespace JarvisLauncher
             if (StartupDelaySeconds > 30) StartupDelaySeconds = 30;
             if (string.IsNullOrWhiteSpace(WakeWord)) WakeWord = "hey_jarvis";
             if (string.IsNullOrWhiteSpace(Model)) Model = "gemini-4-live";
-            if (string.IsNullOrWhiteSpace(Voice)) Voice = "Kore";
+            if (string.IsNullOrWhiteSpace(Voice)) Voice = "fr-fr-assistant-2";
             if (string.IsNullOrWhiteSpace(Hotkey)) Hotkey = "ctrl+alt+v";
             if (StartupBehavior != "prompt" && StartupBehavior != "wake_word" && StartupBehavior != "always_live")
                 StartupBehavior = "prompt";
@@ -1505,15 +1505,29 @@ namespace JarvisLauncher
 
             // Card 2: Gemini Live Voice & Echo
             Panel c2 = CreateCard(page, "Voix Gemini 4 Live & Audio", 280, 174);
-            AddRowLabel(c2, "Voix & Modèle Live", "Voix pré-construite Gemini 4 Live", 40);
+            AddRowLabel(c2, "Voix française posée & Modèle", "fr-fr-assistant-2 = grave, calme & naturel", 40);
             _cbVoice = new DarkComboBox();
-            _cbVoice.Bounds = new Rectangle(256, 44, 118, 28);
-            _cbVoice.Items.AddRange(new object[] { "Kore", "Puck", "Fenrir", "Aoede", "Charon", "Zephyr", "Leda", "Orus" });
+            _cbVoice.Bounds = new Rectangle(256, 44, 152, 28);
+            _cbVoice.Items.AddRange(new object[]
+            {
+                "fr-fr-assistant-2",
+                "fr-fr-concierge-11",
+                "fr-fr-advisor-2",
+                "fr-fr-advisor-8",
+                "fr-fr-assistant-9",
+                "Algieba",
+                "Charon",
+                "Enceladus",
+                "Orus",
+                "Aoede",
+                "Kore",
+                "Puck"
+            });
             _cbVoice.SelectedIndexChanged += (s, e) => { MarkDirty(); };
             c2.Controls.Add(_cbVoice);
 
             _tbModel = new TextBox();
-            _tbModel.Bounds = new Rectangle(384, 45, 142, 26);
+            _tbModel.Bounds = new Rectangle(416, 45, 110, 26);
             _tbModel.BackColor = Theme.BgInput;
             _tbModel.ForeColor = Theme.TextPrimary;
             _tbModel.BorderStyle = BorderStyle.FixedSingle;
@@ -1729,7 +1743,7 @@ namespace JarvisLauncher
             _cfg.WakePatience = (int)Math.Round(_slPatience.Value);
             _cfg.PostStandbyCooldown = Math.Round(_slCooldown.Value, 1);
 
-            _cfg.Voice = _cbVoice.SelectedItem != null ? _cbVoice.SelectedItem.ToString() : "Kore";
+            _cfg.Voice = _cbVoice.SelectedItem != null ? _cbVoice.SelectedItem.ToString() : "fr-fr-assistant-2";
             _cfg.Model = _tbModel.Text.Trim();
             _cfg.EnableEchoGate = _swEchoGate.Checked;
             _cfg.EnableChimes = _swChimes.Checked;

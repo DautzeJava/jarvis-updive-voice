@@ -217,6 +217,31 @@ class DocumentController:
         except Exception as exc:
             return {"ok": False, "verified": False, "error": f"Impossible de lire le PDF : {exc}"}
 
+    def read_pdf_page(self, pdf_path: str | None = None, page: int | None = None) -> dict[str, Any]:
+        """Extract clean text from a specific page of a PDF (<5ms via PyMuPDF) for accurate explanations/summaries."""
+        target = pdf_path or self._last_opened_pdf
+        if not target or not Path(target).is_file():
+            return {"ok": False, "verified": False, "error": "Aucun PDF ouvert ou chemin PDF manquant."}
+        try:
+            idx = self._get_pdf_index(target)
+            if idx.page_count <= 0:
+                return {"ok": False, "verified": False, "error": "PDF vide."}
+            pg = int(page) if page is not None else (self._last_opened_page or 1)
+            pg = max(1, min(pg, idx.page_count))
+            text = re.sub(r"\s+", " ", idx.raw_pages[pg - 1]).strip()
+            return {
+                "ok": True,
+                "verified": True,
+                "path": idx.path,
+                "page": pg,
+                "page_count": idx.page_count,
+                "is_scanned": idx.is_scanned,
+                "text": text[:3500],
+                "truncated": len(text) > 3500,
+            }
+        except Exception as exc:
+            return {"ok": False, "verified": False, "error": f"Erreur lecture page PDF : {exc}"}
+
     def search_pdf(self, pdf_path: str, query: str, max_results: int = 8) -> dict[str, Any]:
         """Accent-insensitive TOC + full-text search across a PDF to find exact page numbers (<20 ms)."""
         t0 = time.perf_counter()
