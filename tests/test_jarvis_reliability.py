@@ -17,8 +17,23 @@ from google.genai import types
 
 from config_manager import load_config, save_config
 from file_navigator import _path_is_under
+from jarvis_hud import JarvisHUD
 from tools import agent_desktop_client as ad_client
 from tools.browser_window import list_browser_tabs
+from tools.butler import (
+    butler_action,
+    daily_briefing,
+    get_butler_prompt_pulse,
+    parse_time_spec,
+    pomodoro_action,
+    reminder_cancel,
+    reminder_list,
+    reminder_set,
+    scene_list,
+    task_add,
+    task_done,
+    task_list,
+)
 from tools.document_control import DocumentController, _resolve_default_pdf_viewer
 from tools.guardrails import TurnActionGuard
 from tools.memory_store import close_connection, delete_memory, memory_action, resolve_alias, save_memory, search_memory
@@ -28,8 +43,8 @@ from tools.registry import _compact_result
 from tools.screen_ocr import find_screen_text, is_ocr_available
 from tools.system_control import audio_control, brightness_control, media_control, system_status, theme_control
 from tools.ui_control import _REF_CACHE, CachedRef, list_ui_controls
-from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate
-from tools.win32_input import INPUT, enumerate_windows, get_monitors_info, resolve_monitor
+from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate, swarm_research
+from tools.win32_input import INPUT, enumerate_windows, get_foreground_window_info, get_monitors_info, resolve_monitor
 from updive_bridge import UpDiveDesktopBridge
 from voice_mode import (
     CHUNK_SAMPLES,
@@ -65,7 +80,7 @@ def test_registry_and_blocking_schemas() -> None:
     decls = bridge.registry.build_declarations(include_standby=True)
     names = [d.name for d in decls]
     assert len(names) == len(set(names)), "Duplicate tool names!"
-    # Consolidated v2.0 18-tool architecture!
+    # Consolidated v3.0 20-tool architecture (HUD + Butler + Swarm + Core PC)!
     expected = {
         "audio_control",
         "system_control",
@@ -84,6 +99,8 @@ def test_registry_and_blocking_schemas() -> None:
         "memory_action",
         "productivity_action",
         "raw_input",
+        "hud_display",
+        "butler_action",
         "enter_standby",
     }
     assert expected.issubset(set(names)), f"Missing consolidated tools: {expected - set(names)}"
@@ -91,11 +108,17 @@ def test_registry_and_blocking_schemas() -> None:
     for d in decls:
         assert d.behavior == types.Behavior.BLOCKING, f"{d.name} is NOT BLOCKING!"
 
+    web_spec = bridge.registry.get_spec("web_research")
+    assert web_spec is not None and "swarm_research" in web_spec.parameters["properties"]["mode"]["enum"]
     ui_spec = bridge.registry.get_spec("interact_ui")
     assert ui_spec is not None and "ref" in ui_spec.parameters["properties"]
     assert "select" in ui_spec.parameters["properties"]["action"]["enum"]
     raw_spec = bridge.registry.get_spec("raw_input")
     assert raw_spec is not None and "scroll" not in raw_spec.parameters["properties"]["action"]["enum"]
+    hud_spec = bridge.registry.get_spec("hud_display")
+    assert hud_spec is not None and "plot" in hud_spec.parameters["properties"]["action"]["enum"]
+    butler_spec = bridge.registry.get_spec("butler_action")
+    assert butler_spec is not None and "briefing" in butler_spec.parameters["properties"]["action"]["enum"]
 
     # Verify central output compactor enforces token budget
     bloated = {
@@ -401,13 +424,133 @@ def test_web_agents_perplexity_firecrawl_playwright() -> None:
     assert fc["ok"] and fc["verified"] and "Bruxelles" in fc.get("markdown", ""), f"Firecrawl failed: {fc}"
     playwright_automate("close")
 
-    # 3. Perplexity search (uses Sonar API if key set, else Gemini Google Search fallback!)
+    # 3. Perplexity search (uses Sonar API if key set, else DuckDuckGo/Gemini fallback!)
     px = perplexity_search("Capitale de la Belgique ? Réponds en 3 mots max.", mode="fast")
     assert px["ok"] and "bruxelles" in px.get("answer", "").lower(), f"Perplexity failed: {px}"
+
+    # 4. 3-Phase Parallel Swarm Research (Web + Memory + PDFs -> Helium synthesis!)
+    sw = swarm_research("Capitale de la Belgique", detail_level="concise", show_hud=False)
+    assert sw["ok"] and sw.get("backend") == "swarm_research" and "bruxelles" in sw.get("answer", "").lower(), f"Swarm research failed: {sw}"
     print(
         f"[PASS] Web Agents verified: Playwright (Chromium OK), Firecrawl ({fc.get('backend')}), "
-        f"Perplexity ({px.get('backend')} -> {px.get('answer', '').strip()[:50]})."
+        f"Perplexity ({px.get('backend')}), SwarmResearch ({sw.get('sources_scraped')} sources in {sw.get('elapsed_ms')}ms)."
     )
+
+
+def test_hud_and_instant_canvas() -> None:
+    import time as _time
+
+    fg_before = get_foreground_window_info().get("hwnd")
+    hud = JarvisHUD(enabled=True, monitor="left", corner="top_right", opacity=0.92)
+    try:
+        started = hud.start()
+        assert started, "JarvisHUD failed to start!"
+        assert hud.get_status()["running"] is True
+
+        t0 = _time.perf_counter()
+        c_res = hud.show_card(
+            title="Test Rapide Jarvis v3",
+            body="Rendu instantané sans vol de focus.",
+            bullets=["Multi-écrans", "Export Paint 1-clic"],
+            code="E = m * c**2",
+            ttl_seconds=10.0,
+        )
+        card_ms = (_time.perf_counter() - t0) * 1000.0
+        assert c_res["ok"] and c_res["verified"], f"show_card failed: {c_res}"
+
+        t1 = _time.perf_counter()
+        p_res = hud.show_diagram(
+            title="Graphe sin(x)",
+            kind="plot",
+            functions=[{"expr": "sin(x)", "label": "sin(x)", "color": "#38BDF8"}],
+            x_range=[-6.28, 6.28],
+            ttl_seconds=10.0,
+        )
+        plot_ms = (_time.perf_counter() - t1) * 1000.0
+        assert p_res["ok"] and p_res["verified"], f"show_diagram(plot) failed: {p_res}"
+
+        b_res = hud.show_diagram(
+            title="Comparaison",
+            kind="bar_chart",
+            bars=[{"label": "A", "value": 40}, {"label": "B", "value": 85}],
+            ttl_seconds=10.0,
+        )
+        assert b_res["ok"] and b_res["verified"]
+
+        cl_res = hud.show_diagram(
+            title="Checklist",
+            kind="checklist",
+            items=[{"text": "HUD actif", "done": True}, {"text": "Paint prêt", "done": False}],
+            ttl_seconds=10.0,
+        )
+        assert cl_res["ok"] and cl_res["verified"]
+
+        an_res = hud.show_annotation(kind="box", x=120, y=120, width=180, height=90, label="Zone", ttl_seconds=2.0)
+        assert an_res["ok"] and an_res["verified"]
+
+        mv_res = hud.reconfigure(monitor="primary", corner="top_right", opacity=0.92)
+        assert mv_res["ok"] and mv_res["verified"]
+
+        fg_after = get_foreground_window_info()
+        fg_hwnd = int(fg_after.get("hwnd") or 0)
+        fg_pid = ctypes.c_ulong(0)
+        if fg_hwnd and os.name == "nt":
+            ctypes.windll.user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+        assert fg_pid.value != os.getpid(), f"HUD stole foreground focus! fg={fg_after} pid={fg_pid.value}"
+
+        hide_res = hud.hide_display("all")
+        assert hide_res["ok"]
+        print(f"[PASS] JarvisHUD v3 verified: zero focus theft, negative-coord monitor='left' OK, card={card_ms:.1f}ms, plot={plot_ms:.1f}ms.")
+    finally:
+        hud.stop()
+
+
+def test_butler_and_active_vision() -> None:
+    import tempfile
+
+    # 1. Butler tasks, reminders, scenes, Pomodoro, briefing (isolated temp SQLite DB)
+    assert parse_time_spec("+15m") is not None
+    assert parse_time_spec("14h30") is not None
+    assert parse_time_spec("demain 8h") is not None
+
+    with tempfile.TemporaryDirectory() as td:
+        dbp = str(Path(td) / "test_butler.db")
+        try:
+            t1 = task_add("Réviser physique", priority="high", due="demain 9h", db_path=dbp)
+            assert t1["ok"] and t1["id"] > 0
+            tl = task_list(db_path=dbp)
+            assert tl["ok"] and tl["count"] == 1
+            td_res = task_done(task_id=t1["id"], db_path=dbp)
+            assert td_res["ok"] and task_list(db_path=dbp)["count"] == 0
+
+            r1 = reminder_set("Boire de l'eau", due="+30m", repeat="none", db_path=dbp)
+            assert r1["ok"] and r1["id"] > 0
+            rl = reminder_list(db_path=dbp)
+            assert rl["ok"] and rl["count"] == 1
+            pulse = get_butler_prompt_pulse(db_path=dbp)
+            assert "Boire" in pulse
+            rc = reminder_cancel(reminder_id=r1["id"], db_path=dbp)
+            assert rc["ok"]
+
+            sc = scene_list(db_path=dbp)
+            assert sc["ok"] and len(sc["scenes"]) >= 5
+
+            p_start = pomodoro_action("start", work_minutes=25, break_minutes=5, label="Test", show_hud=False)
+            assert p_start["ok"] and pomodoro_action("status")["active"] is True
+            assert pomodoro_action("stop")["ok"] and pomodoro_action("status")["active"] is False
+
+            br = daily_briefing(show_hud=False, db_path=dbp)
+            assert br["ok"] and "date_time" in br and "battery" in br, f"Unexpected briefing: {br}"
+        finally:
+            close_connection()
+
+    # 2. Single-grab active-monitor eco vision delta check
+    bridge = UpDiveDesktopBridge(enable_overlay=False)
+    jpg1, th1, box1, d1 = bridge.capture_screen_delta_jpeg(None, None, monitor="active", max_width=768, quality=50, force=True)
+    assert jpg1 is not None and len(jpg1) > 1000 and th1 is not None and box1 is not None
+    jpg2, th2, box2, d2 = bridge.capture_screen_delta_jpeg(th1, box1, monitor="active", max_width=768, quality=50, min_delta_pct=99.0, force=False)
+    assert jpg2 is None and box2 == box1, f"Expected eco filter to skip unchanged frame (delta={d2})"
+    print(f"[PASS] Butler (tasks/reminders/scenes/Pomodoro/briefing) + Multi-Monitor Active Eco Vision ({len(jpg1)//1024}KB, box={box1['width']}x{box1['height']}) verified.")
 
 
 def test_desktop_exe_and_startup() -> None:
@@ -426,6 +569,8 @@ def main() -> None:
     test_silero_vad_wakeword_silence()
     test_semantic_uia_and_productivity()
     test_native_audio_brightness_and_pdf()
+    test_hud_and_instant_canvas()
+    test_butler_and_active_vision()
     test_web_agents_perplexity_firecrawl_playwright()
     asyncio.run(test_gemini_live_full_config())
     test_desktop_exe_and_startup()

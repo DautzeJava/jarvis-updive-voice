@@ -35,8 +35,9 @@ from google import genai
 from google.genai import types
 
 from config_manager import load_config
+from jarvis_hud import JarvisHUD
+from tools.butler import ButlerWatchdog, get_butler_prompt_pulse
 from tools.guardrails import TurnActionGuard
-from tools.win32_input import capture_window_thumbnail_gray, compute_delta_pct
 from updive_bridge import UpDiveDesktopBridge
 
 try:
@@ -114,6 +115,10 @@ class JarvisLiveAssistant:
         enable_pc_control: bool = True,
         confirm_destructive: bool = True,
         smart_screen_tokens: bool = True,
+        hud_enabled: bool = True,
+        hud_monitor: str = "primary",
+        hud_corner: str = "top_right",
+        hud_opacity: float = 0.92,
         debug_wake: bool = False,
     ) -> None:
         self.wake_word = wake_word
@@ -135,6 +140,7 @@ class JarvisLiveAssistant:
         self.enable_pc_control = enable_pc_control
         self.confirm_destructive = confirm_destructive
         self.smart_screen_tokens = smart_screen_tokens
+        self.hud_enabled = bool(hud_enabled)
         self.debug_wake = debug_wake
 
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
@@ -144,6 +150,16 @@ class JarvisLiveAssistant:
 
         self.client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
         self.desktop = UpDiveDesktopBridge(enable_overlay=enable_overlay)
+        self.hud = JarvisHUD(
+            enabled=self.hud_enabled,
+            monitor=hud_monitor,
+            corner=hud_corner,
+            opacity=hud_opacity,
+            on_toggle_live=self._hud_toggle_live,
+            on_toggle_vision=self._hud_toggle_vision,
+        )
+        self.desktop.hud = self.hud
+        self.watchdog = ButlerWatchdog(bridge=self.desktop, enable_chimes=self.enable_chimes)
 
         # Thread-safe audio & mode state (tight standby queue = ~0.96s max so zero stale lag)
         self._mode_lock = threading.Lock()
@@ -251,6 +267,21 @@ class JarvisLiveAssistant:
     def _trigger_wake(self) -> None:
         self._wake_event.set()
 
+    def _hud_toggle_live(self) -> None:
+        """Click on HUD mic icon: wake Jarvis immediately, or enter standby if already live."""
+        with self._mode_lock:
+            live = self._in_live_mode
+        if live and not self.always_live:
+            self._standby_requested.set()
+        else:
+            self._wake_event.set()
+
+    def _hud_toggle_vision(self) -> None:
+        """Click on HUD eye icon: toggle live active-monitor vision on the fly."""
+        self.enable_screen = not self.enable_screen
+        self.hud.set_vision_active(self.enable_screen)
+        print(f"[Vision] Analyse écran en direct : {'ACTIVÉE' if self.enable_screen else 'COUPÉE'}", flush=True)
+
     def _trigger_emergency_stop(self) -> None:
         with self._mode_lock:
             active = self._in_live_mode
@@ -258,6 +289,7 @@ class JarvisLiveAssistant:
             return
         self.desktop.request_stop()
         self._flush_speaker()
+        self.hud.set_state("stopped", "STOP — Action interrompue")
         play_chime_async("stop", enabled=self.enable_chimes)
         print("\n[STOP] Action interrompue par l'utilisateur (Esc).", flush=True)
 
@@ -301,6 +333,8 @@ class JarvisLiveAssistant:
                 spk_rms = self._speaker_rms
                 last_voice = self._last_voice_sent_at
                 tool_busy = self._tool_running
+            if not is_spk:
+                self.hud.set_audio_level(min(1.0, mic_rms / 2200.0))
 
             if self.enable_echo_gate and (is_spk or now < mute_until):
                 barge_threshold = max(1800.0, spk_rms * 2.5)
@@ -377,6 +411,7 @@ class JarvisLiveAssistant:
             samples = np.clip(filtered, -32768.0, 32767.0).astype(np.int16)
             outdata[:] = samples.reshape(-1, 1)
             rms_val = float(np.sqrt(np.mean(filtered * filtered)))
+            self.hud.set_audio_level(min(1.0, rms_val / 2800.0))
             with self._audio_lock:
                 self._speaker_rms = rms_val
         else:
@@ -391,6 +426,8 @@ class JarvisLiveAssistant:
         mon_desc = ", ".join(f"#{m['index']}({m['label']},{m['width']}x{m['height']})" for m in mons) or "1920x1080"
         mem_summary = get_prompt_summary(max_items=6, max_chars=360)
         mem_line = f"\nMÉMOIRE UTILISATEUR : {mem_summary}" if mem_summary else ""
+        butler_pulse = get_butler_prompt_pulse()
+        butler_line = f"\nMAJORDOME : {butler_pulse}" if butler_pulse else ""
         engine_label = "UpDive" if self.desktop.using_updive else "Windows"
         standby_rule = (
             "- Mode Always-Live permanent."
@@ -406,10 +443,10 @@ class JarvisLiveAssistant:
             return (
                 "Tu es Jarvis, assistant vocal français concis et posé (1 à 2 phrases courtes). "
                 "Contrôle PC désactivé.\n"
-                f"{standby_rule}{mem_line}"
+                f"{standby_rule}{mem_line}{butler_line}"
             )
         vision_note = (
-            f"Écrans: {mon_desc} (vidéo basse résolution active)."
+            f"Écrans: {mon_desc} (analyse en direct de l'écran actif en mode éco active)."
             if self.enable_screen
             else (
                 f"Écrans: {mon_desc} (flux vidéo coupé : utilise inspect_screen(mode='ocr') pour lire l'écran en 0 token vidéo, "
@@ -417,17 +454,20 @@ class JarvisLiveAssistant:
             )
         )
         return (
-            f"Tu es Jarvis, assistant vocal Windows calme, posé, concis et 100% honnête ({engine_label}). {vision_note}\n"
+            f"Tu es Jarvis, majordome et assistant vocal Windows calme, posé, concis et 100% honnête ({engine_label}). {vision_note}\n"
             "STYLE : ton posé, sobre, 1 phrase courte (12-18 mots max) sauf demande détaillée.\n"
             "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir exécutée et reçu ok=true & verified=true. "
             "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name).\n"
             "VÉRIFICATION VISUELLE OBLIGATOIRE : si l'utilisateur doute ou contredit ('tu l'as pas affiché', 'tu y es pas', 'tu hallucines', 't'es sûr ?'), "
             "ne réponds JAMAIS 'oui/si' de mémoire ni sur le seul OCR : appelle D'ABORD verify_screen_visual(expectation=...).\n"
-            "EFFICACITÉ : ouvre directement en 1 coup via file_action(action='open', query_or_path=..., page=N) sans multiplier les recherches ; "
-            "utilise memory_action(action='save') dès que l'utilisateur dit 'souviens-toi' ou 'note que' ; "
-            "utilise window_action(..., monitor='left'/'right'/'top'/'primary') sur multi-écran.\n"
+            "AFFICHAGE INSTANTANÉ (<30ms) & MAJORDOME : pour afficher une formule, un schéma, un graphe mathématique, du code, une checklist ou un résumé visuel (avec bouton Paint intégré), "
+            "appelle hud_display (card/plot/diagram/bar_chart/checklist/image/move/hide) sans voler le focus ; "
+            "pour briefing, tâches, rappels, scènes (étude/focus/travail/nuit/détente), Pomodoro ou presse-papiers intelligent, utilise butler_action ; "
+            "pour une recherche approfondie multi-sources (Web + mémoire + PDFs), utilise web_research(mode='swarm_research').\n"
+            "EFFICACITÉ : ouvre directement en 1 coup via file_action(action='open', query_or_path=..., page=N) ; "
+            "memory_action(action='save') pour 'souviens-toi'/'note que' ; window_action(..., monitor='left'/'right'/'top'/'primary') sur multi-écran.\n"
             f"{confirm_rule}\n"
-            f"{standby_rule}{mem_line}"
+            f"{standby_rule}{mem_line}{butler_line}"
         )
 
     async def _send_fresh_screen_frame(self, session: Any) -> None:
@@ -435,7 +475,7 @@ class JarvisLiveAssistant:
             return
         try:
             jpeg_bytes, _meta = await asyncio.to_thread(
-                self.desktop.capture_screen_jpeg, 1, 1024, 60
+                self.desktop.capture_screen_jpeg, "active", 768, 55
             )
             await session.send_realtime_input(
                 video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
@@ -447,8 +487,10 @@ class JarvisLiveAssistant:
         self._standby_requested.clear()
         self.desktop.clear_stop()
 
-        # Instant acoustic feedback (<20ms) + non-blocking background overlay launch!
+        # Instant acoustic feedback (<20ms) + HUD state + non-blocking background overlay launch!
         self._extend_mic_mute(0.11)
+        self.hud.set_state("always_live" if self.always_live else "listening")
+        self.hud.set_vision_active(self.enable_screen)
         play_chime_async("wake", enabled=self.enable_chimes)
         threading.Thread(
             target=lambda: (
@@ -521,10 +563,9 @@ class JarvisLiveAssistant:
                     "session_resumption": types.SessionResumptionConfig(
                         handle=self._resumption_handle
                     ),
+                    "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
                     "system_instruction": types.Content(parts=[types.Part(text=system_prompt)]),
                 }
-                if self.enable_screen:
-                    config_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_LOW
                 if decls:
                     config_kwargs["tools"] = [types.Tool(function_declarations=decls)]
                 config = types.LiveConnectConfig(**config_kwargs)
@@ -551,10 +592,9 @@ class JarvisLiveAssistant:
                         tasks = [
                             asyncio.create_task(self._task_send_audio(session, live_queue)),
                             asyncio.create_task(self._task_receive(session, session_done)),
+                            asyncio.create_task(self._task_send_screen(session, session_done)),
                             asyncio.create_task(session_done.wait()),
                         ]
-                        if self.enable_screen:
-                            tasks.append(asyncio.create_task(self._task_send_screen(session, session_done)))
 
                         done, pending = await asyncio.wait(
                             tasks, return_when=asyncio.FIRST_COMPLETED
@@ -588,6 +628,8 @@ class JarvisLiveAssistant:
             if self._standby_requested.is_set():
                 self._resumption_handle = None
             play_chime_async("sleep", enabled=self.enable_chimes)
+            self.hud.set_audio_level(0.0)
+            self.hud.set_state("standby")
             threading.Thread(
                 target=self.desktop.set_overlay_status,
                 args=("Jarvis • Veille", False),
@@ -610,31 +652,42 @@ class JarvisLiveAssistant:
             )
 
     async def _task_send_screen(self, session: Any, session_done: asyncio.Event) -> None:
-        """Smart change-triggered screen streaming (cuts idle video token consumption by ~75-85%)."""
+        """Single-grab multi-monitor active-screen eco streaming (~150-300 tok/min, pauses during tool calls)."""
         interval = 1.0 / self.screen_fps
         consecutive_errors = 0
         last_thumb = None
+        last_box: dict[str, int] | None = None
         last_sent_at = 0.0
         while not self._shutdown_event.is_set() and not self._standby_requested.is_set():
+            if not self.enable_screen:
+                last_thumb = None
+                last_box = None
+                await asyncio.sleep(0.5)
+                continue
+            with self._audio_lock:
+                tool_busy = self._tool_running
+            if tool_busy:
+                await asyncio.sleep(0.35)
+                continue
             try:
                 now = time.monotonic()
-                should_send = True
-                cur_thumb = None
-                if self.smart_screen_tokens:
-                    cur_thumb = await asyncio.to_thread(capture_window_thumbnail_gray, None)
-                    if last_thumb is not None and (now - last_sent_at) < 45.0:
-                        delta = compute_delta_pct(last_thumb, cur_thumb)
-                        if 0.0 <= delta < 1.5:
-                            should_send = False
-
-                if should_send:
-                    jpeg_bytes, _meta = await asyncio.to_thread(
-                        self.desktop.capture_screen_jpeg, 1, 768, 50
-                    )
+                heartbeat_due = (not self.smart_screen_tokens) or (last_thumb is None) or ((now - last_sent_at) >= 45.0)
+                jpeg_bytes, cur_thumb, cur_box, _delta = await asyncio.to_thread(
+                    self.desktop.capture_screen_delta_jpeg,
+                    last_thumb,
+                    last_box,
+                    monitor="active",
+                    max_width=768,
+                    quality=50,
+                    min_delta_pct=1.8,
+                    force=heartbeat_due,
+                )
+                if jpeg_bytes is not None:
                     await session.send_realtime_input(
                         video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
                     )
                     last_thumb = cur_thumb
+                    last_box = cur_box
                     last_sent_at = now
                 consecutive_errors = 0
             except asyncio.CancelledError:
@@ -686,6 +739,7 @@ class JarvisLiveAssistant:
                             continue
                         name = fc.name
                         args = dict(fc.args or {})
+                        self.hud.set_state("thinking", f"Action : {name}")
                         call_sig = f"{name}:{sorted(args.items())}"
                         if current_speaker is not None:
                             print("", flush=True)
@@ -753,6 +807,7 @@ class JarvisLiveAssistant:
                     with self._audio_lock:
                         self._tool_running = False
                         self._last_voice_sent_at = time.monotonic()
+                    self.hud.set_state("always_live" if self.always_live else "listening")
 
                 if responses and not session_done.is_set():
                     await session.send_tool_response(function_responses=responses)
@@ -789,6 +844,7 @@ class JarvisLiveAssistant:
                 if content:
                     if getattr(content, "interrupted", False):
                         self._flush_speaker()
+                        self.hud.set_state("always_live" if self.always_live else "listening")
                         if current_speaker is not None:
                             print("", flush=True)
                             current_speaker = None
@@ -811,11 +867,15 @@ class JarvisLiveAssistant:
                         turn_user_text.append(in_tx.text)
                         guard.record_user_text("".join(turn_user_text))
                         _print_stream("Toi", in_tx.text)
+                        self.hud.set_state("always_live" if self.always_live else "listening")
+                        self.hud.set_transcript("Toi", "".join(turn_user_text))
 
                     out_tx = getattr(content, "output_transcription", None)
                     if out_tx and getattr(out_tx, "text", None):
                         _print_stream("Jarvis", out_tx.text)
                         turn_output_text.append(out_tx.text)
+                        self.hud.set_state("speaking")
+                        self.hud.set_transcript("Jarvis", "".join(turn_output_text))
 
                     model_turn = getattr(content, "model_turn", None)
                     if model_turn and getattr(model_turn, "parts", None):
@@ -826,6 +886,7 @@ class JarvisLiveAssistant:
                                     self._play_queue.append(bytes(inline.data))
 
                     if getattr(content, "turn_complete", False):
+                        self.hud.set_state("always_live" if self.always_live else "listening")
                         if current_speaker is not None:
                             print("", flush=True)
                             current_speaker = None
@@ -952,9 +1013,15 @@ class JarvisLiveAssistant:
         engine_status = "UpDive connecté" if self.desktop.using_updive else "Moteur Windows intégré"
         print(
             f"[Init] {engine_status} | Modèle: {self.model_name} | Voix: {self.voice} | "
-            f"Vision: {self.enable_screen} ({self.screen_fps} FPS) | Echo-gate: {self.enable_echo_gate}",
+            f"Vision: {self.enable_screen} ({self.screen_fps} FPS) | HUD: {self.hud_enabled} ({self.hud.monitor}/{self.hud.corner}) | Echo-gate: {self.enable_echo_gate}",
             flush=True,
         )
+        if self.hud_enabled:
+            hud_ok = self.hud.start()
+            if hud_ok:
+                self.hud.set_vision_active(self.enable_screen)
+                self.hud.set_state("always_live" if self.always_live else "standby")
+        self.watchdog.start()
 
         with (
             sd.InputStream(
@@ -990,6 +1057,8 @@ class JarvisLiveAssistant:
             finally:
                 self._shutdown_event.set()
                 self._flush_speaker()
+                self.watchdog.stop()
+                self.hud.stop()
                 try:
                     live_loop.close()
                 except Exception:
@@ -1031,6 +1100,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-screen", action="store_true", help="Disable live screen vision frames")
     parser.add_argument("--fps", type=float, default=None, help="Screen capture FPS (default: 0.5)")
     parser.add_argument("--no-overlay", action="store_true", help="Disable UpDive visual overlay IPC")
+    parser.add_argument("--no-hud", action="store_true", help="Disable persistent corner HUD overlay")
+    parser.add_argument("--hud-monitor", default=None, help="HUD monitor: primary, left, right, top, bottom, or 1..3")
+    parser.add_argument("--hud-corner", default=None, help="HUD corner: top_right, top_left, bottom_right, bottom_left")
     parser.add_argument("--no-echo-gate", action="store_true", help="Disable laptop speaker echo gating")
     parser.add_argument("--debug-wake", action="store_true", help="Print wake-word near-miss scores for tuning")
     parser.add_argument("--list-mics", action="store_true", help="List available microphones and exit")
@@ -1078,6 +1150,10 @@ def main() -> None:
         enable_pc_control=bool(cfg["enable_pc_control"]),
         confirm_destructive=bool(cfg["confirm_destructive"]),
         smart_screen_tokens=bool(cfg.get("smart_screen_tokens", True)),
+        hud_enabled=(not args.no_hud) and bool(cfg.get("hud_enabled", True)),
+        hud_monitor=args.hud_monitor if args.hud_monitor is not None else str(cfg.get("hud_monitor", "primary")),
+        hud_corner=args.hud_corner if args.hud_corner is not None else str(cfg.get("hud_corner", "top_right")),
+        hud_opacity=float(cfg.get("hud_opacity", 0.92)),
         debug_wake=args.debug_wake,
     )
     assistant.run(start_active=args.start_active)

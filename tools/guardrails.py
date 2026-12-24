@@ -104,6 +104,19 @@ DOMAIN_CLAIM_PATTERNS: dict[str, re.Pattern[str]] = {
         r")\b",
         flags=re.IGNORECASE,
     ),
+    "butler": re.compile(
+        r"\b("
+        r"j'ai (?:ajouté|coché|terminé|programmé|activé|lancé) (?:la tâche|cette tâche|un rappel|le rappel|la scène|le mode|un pomodoro|le pomodoro)|"
+        r"la scène .+ est activée|le rappel est programmé"
+        r")\b",
+        flags=re.IGNORECASE,
+    ),
+    "hud": re.compile(
+        r"\b("
+        r"j'ai affiché (?:la carte|le graphique|le schéma|le diagramme|l'image|le résumé) (?:à l'écran|sur le hud)"
+        r")\b",
+        flags=re.IGNORECASE,
+    ),
     "generic_action": re.compile(
         r"\b("
         r"j'ai (?:ouvert|lancé|fermé|cliqué|tapé|écrit|affiché|minimisé|maximisé|effectué|fait)|"
@@ -125,7 +138,9 @@ DOMAIN_TOOL_HINTS: dict[str, str] = {
     "browser": "browser_action",
     "ui_control": "interact_ui (ref/target/OCR)",
     "productivity": "productivity_action",
-    "generic_action": "l'outil PC correspondant (file_action, launch_app, interact_ui, window_action, etc.)",
+    "butler": "butler_action",
+    "hud": "hud_display",
+    "generic_action": "l'outil PC correspondant (file_action, launch_app, interact_ui, window_action, butler_action, hud_display, etc.)",
 }
 
 # Keyboard keys that MUST NEVER be faked via keyboard_action because dedicated native APIs exist

@@ -801,6 +801,48 @@ def get_monitor_box_for_window(hwnd: int | None = None, *, use_cursor: bool = Fa
         return {"left": 0, "top": 0, "width": 1920, "height": 1080}
 
 
+def resolve_capture_box(monitor: int | str = "active") -> dict[str, int]:
+    """Resolve physical capture box for 'active' (foreground window monitor, fallback cursor), 'cursor', or spatial/index."""
+    if isinstance(monitor, int):
+        try:
+            with mss.MSS() as sct:
+                idx = monitor if 0 <= monitor < len(sct.monitors) else (1 if len(sct.monitors) > 1 else 0)
+                m = sct.monitors[idx]
+                return {"left": int(m["left"]), "top": int(m["top"]), "width": int(m["width"]), "height": int(m["height"])}
+        except Exception:
+            return {"left": 0, "top": 0, "width": 1920, "height": 1080}
+
+    s = str(monitor or "active").strip().lower()
+    if s == "cursor":
+        return get_monitor_box_for_window(None, use_cursor=True)
+    if s == "active":
+        fg = get_foreground_window_info()
+        hwnd = int(fg.get("hwnd") or 0)
+        if not hwnd or (fg.get("title") or "").lower() in _SHELL_NOISE_TITLES:
+            return get_monitor_box_for_window(None, use_cursor=True)
+        return get_monitor_box_for_window(hwnd, use_cursor=False)
+    m = resolve_monitor(s)
+    if m is not None:
+        return {"left": int(m["left"]), "top": int(m["top"]), "width": int(m["width"]), "height": int(m["height"])}
+    return get_monitor_box_for_window(None, use_cursor=False)
+
+
+def bgra_to_thumbnail_gray(bgra: bytes, width: int, height: int) -> np.ndarray:
+    """Zero-copy strided grayscale thumbnail from raw BGRA capture (~1ms)."""
+    raw = np.frombuffer(bgra, dtype=np.uint8).reshape(height, width, 4)
+    sy = max(1, height // 120)
+    sx = max(1, width // 200)
+    sub = raw[::sy, ::sx, :3]
+    return (
+        (
+            sub[:, :, 2].astype(np.int16) * 77
+            + sub[:, :, 1].astype(np.int16) * 150
+            + sub[:, :, 0].astype(np.int16) * 29
+        )
+        >> 8
+    )
+
+
 def snap_window(hwnd: int, position: str, monitor: str | int | None = None) -> dict[str, Any]:
     """Pixel-perfect DWM-compensated window snapping across ANY monitor (left/right/top/bottom/center/move_to_monitor)."""
     if not hwnd or os.name != "nt":

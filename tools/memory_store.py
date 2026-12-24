@@ -7,13 +7,14 @@ Persists user facts, preferences, folder/course aliases (e.g. "mon cours de phys
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 import unicodedata
 
 from rapidfuzz import fuzz
@@ -67,6 +68,7 @@ def _get_conn(custom_path: str | None = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=3000;")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS memories (
@@ -105,6 +107,13 @@ def _get_conn(custom_path: str | None = None) -> sqlite3.Connection:
     _CONN = conn
     _DB_PATH_USED = target
     return conn
+
+
+@contextmanager
+def shared_db(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
+    """Thread-safe shared SQLite WAL connection reused by tools/butler.py."""
+    with _LOCK:
+        yield _get_conn(db_path)
 
 
 def _fts_quote_query(query: str) -> str:

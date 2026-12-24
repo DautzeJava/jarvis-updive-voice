@@ -87,6 +87,10 @@ def compact_result(raw: dict[str, Any], max_json_chars: int = 1800) -> dict[str,
                 "citations",
                 "memories",
                 "notifications",
+                "tasks",
+                "reminders",
+                "scenes",
+                "local_hits",
             ):
                 val = out.get(list_key)
                 if isinstance(val, list) and len(val) > 5:

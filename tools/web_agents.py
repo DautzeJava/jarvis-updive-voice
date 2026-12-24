@@ -621,3 +621,159 @@ def firecrawl_scrape(
     )
     fb["backend"] = "gemini_fallback"
     return fb
+
+
+# =============================================================================
+# 4. Parallel Multi-Source Swarm Research (Web + Local Memory + Local PDFs -> Helium)
+# =============================================================================
+
+
+def _fast_http_scrape(url: str, max_chars: int = 800, timeout: float = 1.8) -> tuple[str, str]:
+    """Fast lightweight HTTP fetch + clean text extraction for parallel swarm fan-out."""
+    try:
+        r = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=timeout,
+        )
+        if r.status_code != 200 or "text/html" not in (r.headers.get("content-type") or "").lower():
+            return "", ""
+        title, text, _links = _html_to_clean_markdown(r.text, max_chars=max_chars)
+        return title, text
+    except Exception:
+        return "", ""
+
+
+def swarm_research(
+    query: str,
+    *,
+    detail_level: str = "concise",
+    navigator: Any | None = None,
+    doc_controller: Any | None = None,
+    bridge: Any | None = None,
+    show_hud: bool = True,
+) -> dict[str, Any]:
+    """3-phase parallel multi-source research swarm:
+    Phase 1: Parallel fan-out across DuckDuckGo + local SQLite memory + local PDFs
+    Phase 2: Parallel HTTP scraping of top 3 distinct web sources (+ selective Playwright fallback)
+    Phase 3: Single grounded synthesis via gemini-4-helium (+ optional instant HUD summary card)
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import urllib.parse
+
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "verified": False, "error": "Requête swarm_research vide."}
+
+    t0 = time.perf_counter()
+
+    # Phase 1: Parallel discovery (Web + Local Memory + Local PDFs)
+    def _local_pdf_probe() -> list[str]:
+        if navigator is None or doc_controller is None:
+            return []
+        try:
+            sr = navigator.search_files(q, file_type="pdf", limit=2)
+            out_hits: list[str] = []
+            for item in (sr.get("results") or [])[:2]:
+                if float(item.get("score", 0)) >= 76.0:
+                    pr = doc_controller.search_pdf(item["path"], q, max_results=2)
+                    if pr.get("ok") and pr.get("matches"):
+                        m0 = pr["matches"][0]
+                        out_hits.append(f"[PDF {item['name']} p.{m0['page']}] {m0.get('snippet', '')[:200]}")
+            return out_hits
+        except Exception:
+            return []
+
+    def _local_mem_probe() -> list[str]:
+        try:
+            from tools.memory_store import search_memory
+
+            mr = search_memory(q, limit=3)
+            return [f"[Mémoire {m['category']}] {m['key']}: {m['value']}" for m in (mr.get("memories") or [])]
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_web = pool.submit(_duckduckgo_web_search, q, 6)
+        f_mem = pool.submit(_local_mem_probe)
+        f_pdf = pool.submit(_local_pdf_probe)
+        web_hits = f_web.result()
+        mem_hits = f_mem.result()
+        pdf_hits = f_pdf.result()
+
+    # Phase 2: Parallel scrape of top 3 distinct domains
+    distinct_urls: list[dict[str, str]] = []
+    seen_domains: set[str] = set()
+    for h in web_hits:
+        dom = urllib.parse.urlparse(h["url"]).netloc.lower().replace("www.", "")
+        if dom and dom not in seen_domains:
+            seen_domains.add(dom)
+            distinct_urls.append(h)
+        if len(distinct_urls) >= 3:
+            break
+
+    scraped_blocks: list[str] = []
+    citations: list[str] = []
+    if distinct_urls:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [(h, pool.submit(_fast_http_scrape, h["url"], 750, 1.8)) for h in distinct_urls]
+            for h, fut in futs:
+                title, body = fut.result()
+                citations.append(h["url"])
+                if len(body) >= 180:
+                    scraped_blocks.append(f"Source ({title or h['title']} — {h['url']}):\n{body}")
+                elif h.get("snippet"):
+                    scraped_blocks.append(f"Source ({h['title']} — {h['url']}): {h['snippet']}")
+
+    # Selective Playwright fallback if ALL HTTP scrapes returned thin snippets (JS-only SPA sites)
+    if distinct_urls and not any("\n" in b for b in scraped_blocks) and (time.perf_counter() - t0) < 3.0:
+        pw_res = _PW_WORKER.call("scrape_isolated", {"url": distinct_urls[0]["url"], "max_chars": 900}, timeout=6.0)
+        if pw_res.get("ok") and pw_res.get("text"):
+            scraped_blocks.insert(0, f"Source JS ({pw_res.get('title')} — {distinct_urls[0]['url']}):\n{pw_res['text']}")
+
+    local_hits = mem_hits + pdf_hits
+    context_sections: list[str] = []
+    if local_hits:
+        context_sections.append("SOURCES LOCALES PC :\n" + "\n".join(local_hits[:4]))
+    if scraped_blocks:
+        context_sections.append("SOURCES WEB PARALLÈLES :\n" + "\n\n".join(scraped_blocks[:3]))
+
+    if not context_sections:
+        return {"ok": False, "verified": False, "error": "Aucune source web ou locale trouvée pour cette recherche."}
+
+    # Phase 3: Single grounded synthesis via gemini-4-helium!
+    synth_prompt = (
+        f"Question utilisateur : {q}\n\n"
+        + "\n\n".join(context_sections)[:2800]
+        + "\n\nSynthétise une réponse factuelle, claire et structurée en français à partir de ces sources."
+    )
+    res = deep_think_and_research(
+        question=synth_prompt,
+        include_screen=False,
+        use_web_search=False,
+        detail_level=detail_level,
+        task_type="reasoning",
+    )
+    ans = (res.get("answer") or "").strip()
+    if not res.get("ok") or not ans:
+        ans = " ".join(b[:240] for b in scraped_blocks[:2])[:700]
+
+    if show_hud and bridge is not None and getattr(bridge, "hud", None) and ans:
+        bridge.hud.show_card(
+            title=f"Recherche Swarm • {q[:34]}",
+            body=ans,
+            bullets=[urllib.parse.urlparse(u).netloc for u in citations[:3]],
+            ttl_seconds=28.0,
+        )
+
+    return {
+        "ok": bool(ans),
+        "verified": bool(ans),
+        "backend": "swarm_research",
+        "model": res.get("model"),
+        "answer": ans,
+        "citations": citations[:4],
+        "local_hits": local_hits[:3],
+        "sources_scraped": len(scraped_blocks),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }

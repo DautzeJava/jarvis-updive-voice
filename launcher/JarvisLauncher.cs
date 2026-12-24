@@ -222,6 +222,10 @@ namespace JarvisLauncher
         [DataMember(Name = "enable_screen_vision", EmitDefaultValue = true)] public bool EnableScreenVision;
         [DataMember(Name = "screen_fps", EmitDefaultValue = true)] public double ScreenFps;
         [DataMember(Name = "enable_overlay", EmitDefaultValue = true)] public bool EnableOverlay;
+        [DataMember(Name = "hud_enabled", EmitDefaultValue = true)] public bool HudEnabled;
+        [DataMember(Name = "hud_monitor", EmitDefaultValue = true)] public string HudMonitor;
+        [DataMember(Name = "hud_corner", EmitDefaultValue = true)] public string HudCorner;
+        [DataMember(Name = "hud_opacity", EmitDefaultValue = true)] public double HudOpacity;
         [DataMember(Name = "confirm_destructive", EmitDefaultValue = true)] public bool ConfirmDestructive;
         [DataMember(Name = "show_console", EmitDefaultValue = true)] public bool ShowConsole;
         [DataMember(Name = "smart_screen_tokens", EmitDefaultValue = true)] public bool SmartScreenTokens;
@@ -260,9 +264,13 @@ namespace JarvisLauncher
             EnableEchoGate = true;
             EnableChimes = true;
             EnablePcControl = true;
-            EnableScreenVision = false;
+            EnableScreenVision = true;
             ScreenFps = 0.5;
             EnableOverlay = true;
+            HudEnabled = true;
+            HudMonitor = "primary";
+            HudCorner = "top_right";
+            HudOpacity = 0.92;
             ConfirmDestructive = true;
             ShowConsole = false;
             SmartScreenTokens = true;
@@ -294,6 +302,11 @@ namespace JarvisLauncher
             if (FirecrawlApiKey == null) FirecrawlApiKey = "";
             if (DefaultMode != "wake_word" && DefaultMode != "always_live")
                 DefaultMode = "wake_word";
+            if (string.IsNullOrWhiteSpace(HudMonitor)) HudMonitor = "primary";
+            if (HudCorner != "top_right" && HudCorner != "top_left" && HudCorner != "bottom_right" && HudCorner != "bottom_left")
+                HudCorner = "top_right";
+            if (HudOpacity < 0.50) HudOpacity = 0.50;
+            if (HudOpacity > 1.00) HudOpacity = 1.00;
         }
 
         public JarvisConfig Clone()
@@ -1130,6 +1143,10 @@ namespace JarvisLauncher
         private ModernToggleSwitch _swConfirmDestructive;
         private ModernToggleSwitch _swScreenVision;
         private ModernSlider _slScreenFps;
+        private ModernToggleSwitch _swHudEnabled;
+        private DarkComboBox _cbHudMonitor;
+        private DarkComboBox _cbHudCorner;
+        private ModernSlider _slHudOpacity;
         private TextBox _tbPerplexityKey;
         private TextBox _tbFirecrawlKey;
 
@@ -1566,7 +1583,7 @@ namespace JarvisLauncher
             Panel page = new Panel();
 
             Panel c1 = CreateCard(page, "Contrôle PC Natif & Sécurité", 16, 174);
-            AddRowLabel(c1, "Activer le contrôle PC complet (25 APIs)", "Son, PDF, boutons UI, fichiers, navigateur, fenêtres", 42);
+            AddRowLabel(c1, "Activer le contrôle PC & Majordome (20 APIs)", "Son, PDF, UI, HUD, Majordome, Swarm, fenêtres", 42);
             _swPcControl = new ModernToggleSwitch();
             _swPcControl.Location = new Point(482, 48);
             _swPcControl.CheckedChanged += (s, e) => { MarkDirty(); };
@@ -1584,8 +1601,8 @@ namespace JarvisLauncher
             _swConfirmDestructive.CheckedChanged += (s, e) => { MarkDirty(); };
             c1.Controls.Add(_swConfirmDestructive);
 
-            Panel c2 = CreateCard(page, "Vision Écran & Économie Tokens", 204, 128);
-            AddRowLabel(c2, "Partager l'écran (mode éco auto sur changements)", "N'envoie une image que si l'écran change (~80% d'économie)", 42);
+            Panel c2 = CreateCard(page, "Vision Écran en Direct & Économie Tokens", 204, 128);
+            AddRowLabel(c2, "Analyse écran en direct (multi-écrans éco)", "Suit automatiquement ton écran actif (~150-300 tok/min)", 42);
             _swScreenVision = new ModernToggleSwitch();
             _swScreenVision.Location = new Point(482, 48);
             _swScreenVision.CheckedChanged += (s, e) =>
@@ -1601,8 +1618,42 @@ namespace JarvisLauncher
             _slScreenFps.ValueChanged += (s, e) => { MarkDirty(); };
             c2.Controls.Add(_slScreenFps);
 
-            Panel c3 = CreateCard(page, "Clés API Web (Perplexity & Firecrawl — optionnelles)", 346, 126);
-            AddRowLabel(c3, "Perplexity API Key (Sonar)", "Repli auto sur Google Search si vide", 40);
+            Panel cHud = CreateCard(page, "HUD Flottant Jarvis (Calque Multi-écrans)", 346, 214);
+            AddRowLabel(cHud, "Afficher le calque HUD permanent", "Pilule par-dessus tes fenêtres + affichage <30ms & Paint", 42);
+            _swHudEnabled = new ModernToggleSwitch();
+            _swHudEnabled.Location = new Point(482, 48);
+            _swHudEnabled.CheckedChanged += (s, e) =>
+            {
+                bool en = _swHudEnabled.Checked;
+                if (_cbHudMonitor != null) _cbHudMonitor.Enabled = en;
+                if (_cbHudCorner != null) _cbHudCorner.Enabled = en;
+                if (_slHudOpacity != null) _slHudOpacity.Enabled = en;
+                MarkDirty();
+            };
+            cHud.Controls.Add(_swHudEnabled);
+
+            AddRowLabel(cHud, "Écran d'affichage du HUD", "primary, left, right, top, bottom ou numéro 1..3", 86);
+            _cbHudMonitor = new DarkComboBox();
+            _cbHudMonitor.Bounds = new Rectangle(356, 90, 170, 28);
+            _cbHudMonitor.Items.AddRange(new object[] { "primary", "left", "right", "top", "bottom", "1", "2", "3" });
+            _cbHudMonitor.SelectedIndexChanged += (s, e) => { MarkDirty(); };
+            cHud.Controls.Add(_cbHudMonitor);
+
+            AddRowLabel(cHud, "Coin d'ancrage du HUD", "Coin choisi sur l'écran sélectionné", 128);
+            _cbHudCorner = new DarkComboBox();
+            _cbHudCorner.Bounds = new Rectangle(356, 132, 170, 28);
+            _cbHudCorner.Items.AddRange(new object[] { "top_right", "top_left", "bottom_right", "bottom_left" });
+            _cbHudCorner.SelectedIndexChanged += (s, e) => { MarkDirty(); };
+            cHud.Controls.Add(_cbHudCorner);
+
+            AddRowLabel(cHud, "Opacité du calque HUD", "50% à 100% (recommandé : 92%)", 168);
+            _slHudOpacity = new ModernSlider(0.50, 1.00, 0.02, 0.92, "{0:P0}");
+            _slHudOpacity.Location = new Point(256, 170);
+            _slHudOpacity.ValueChanged += (s, e) => { MarkDirty(); };
+            cHud.Controls.Add(_slHudOpacity);
+
+            Panel c3 = CreateCard(page, "Clés API Web (Perplexity & Firecrawl — optionnelles)", 574, 126);
+            AddRowLabel(c3, "Perplexity API Key (Sonar)", "Repli auto sur DuckDuckGo + Swarm gratuit si vide", 40);
             _tbPerplexityKey = new TextBox();
             _tbPerplexityKey.Bounds = new Rectangle(256, 44, 270, 26);
             _tbPerplexityKey.BackColor = Theme.BgInput;
@@ -1623,6 +1674,11 @@ namespace JarvisLauncher
             _tbFirecrawlKey.Font = new Font("Consolas", 8.8f);
             _tbFirecrawlKey.TextChanged += (s, e) => { MarkDirty(); };
             c3.Controls.Add(_tbFirecrawlKey);
+
+            Panel spacer = new Panel();
+            spacer.Bounds = new Rectangle(0, 712, 10, 16);
+            spacer.BackColor = Color.Transparent;
+            page.Controls.Add(spacer);
 
             return page;
         }
@@ -1741,6 +1797,13 @@ namespace JarvisLauncher
             _swScreenVision.Checked = _cfg.EnableScreenVision;
             _slScreenFps.Value = _cfg.ScreenFps;
             _slScreenFps.Enabled = _cfg.EnableScreenVision;
+            _swHudEnabled.Checked = _cfg.HudEnabled;
+            SelectComboItem(_cbHudMonitor, _cfg.HudMonitor);
+            SelectComboItem(_cbHudCorner, _cfg.HudCorner);
+            _slHudOpacity.Value = _cfg.HudOpacity;
+            _cbHudMonitor.Enabled = _cfg.HudEnabled;
+            _cbHudCorner.Enabled = _cfg.HudEnabled;
+            _slHudOpacity.Enabled = _cfg.HudEnabled;
             _tbPerplexityKey.Text = _cfg.PerplexityApiKey ?? "";
             _tbFirecrawlKey.Text = _cfg.FirecrawlApiKey ?? "";
 
@@ -1789,6 +1852,10 @@ namespace JarvisLauncher
             _cfg.ConfirmDestructive = _swConfirmDestructive.Checked;
             _cfg.EnableScreenVision = _swScreenVision.Checked;
             _cfg.ScreenFps = Math.Round(_slScreenFps.Value, 1);
+            _cfg.HudEnabled = _swHudEnabled.Checked;
+            _cfg.HudMonitor = _cbHudMonitor.SelectedItem != null ? _cbHudMonitor.SelectedItem.ToString() : "primary";
+            _cfg.HudCorner = _cbHudCorner.SelectedItem != null ? _cbHudCorner.SelectedItem.ToString() : "top_right";
+            _cfg.HudOpacity = Math.Round(_slHudOpacity.Value, 2);
             _cfg.PerplexityApiKey = _tbPerplexityKey.Text.Trim();
             _cfg.FirecrawlApiKey = _tbFirecrawlKey.Text.Trim();
 

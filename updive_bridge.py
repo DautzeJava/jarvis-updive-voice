@@ -36,6 +36,7 @@ from PIL import Image as PILImage
 
 from file_navigator import FastFileNavigator
 from tools.registry import ToolRegistry
+from tools.win32_input import bgra_to_thumbnail_gray, compute_delta_pct, resolve_capture_box
 
 IPC_HOST = "127.0.0.1"
 IPC_PORT = 47621
@@ -417,6 +418,7 @@ class UpDiveDesktopBridge:
         self.updive_dir = _find_updive_dir()
         self._stop_flag_path = (self.updive_dir / "updive_stop.flag") if self.updive_dir else None
         self.overlay = UpDiveOverlayClient(self.updive_dir) if enable_overlay else None
+        self.hud: Any | None = None
         self.using_updive = False
         self.navigator = FastFileNavigator()
 
@@ -501,9 +503,56 @@ class UpDiveDesktopBridge:
                 pass
 
     def capture_screen_jpeg(
-        self, monitor: int = 1, max_width: int = 1024, quality: int = 55
+        self, monitor: int | str = "active", max_width: int = 768, quality: int = 50
     ) -> tuple[bytes, dict[str, Any]]:
-        return self.engine.capture_screen_jpeg(monitor, max_width, quality)
+        """Capture any monitor ('active', 'cursor', 'primary', 'left', 'right', 'top', 'bottom', or 1..3) as JPEG."""
+        box = resolve_capture_box(monitor)
+        with mss.MSS() as sct:
+            shot = sct.grab(box)
+        img = PILImage.frombytes("RGB", shot.size, shot.rgb)
+        if img.width > max_width:
+            ratio = max_width / float(img.width)
+            img = img.resize((max_width, max(1, int(img.height * ratio))), PILImage.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=False)
+        meta = {
+            "monitor": monitor,
+            "left": box["left"],
+            "top": box["top"],
+            "source_width": shot.width,
+            "source_height": shot.height,
+            "width": img.width,
+            "height": img.height,
+        }
+        return buf.getvalue(), meta
+
+    def capture_screen_delta_jpeg(
+        self,
+        last_thumb: np.ndarray | None,
+        last_box: dict[str, int] | None,
+        *,
+        monitor: int | str = "active",
+        max_width: int = 768,
+        quality: int = 50,
+        min_delta_pct: float = 1.8,
+        force: bool = False,
+    ) -> tuple[bytes | None, np.ndarray | None, dict[str, int] | None, float]:
+        """Single-grab multi-monitor eco capture: encodes JPEG ONLY when screen/monitor changed or heartbeat due."""
+        box = resolve_capture_box(monitor)
+        with mss.MSS() as sct:
+            shot = sct.grab(box)
+        thumb = bgra_to_thumbnail_gray(shot.bgra, shot.width, shot.height)
+        monitor_switched = last_box is not None and box != last_box
+        delta = 100.0 if (last_thumb is None or monitor_switched) else compute_delta_pct(last_thumb, thumb)
+        if not force and not monitor_switched and last_thumb is not None and 0.0 <= delta < min_delta_pct:
+            return None, thumb, box, delta
+        img = PILImage.frombytes("RGB", shot.size, shot.rgb)
+        if img.width > max_width:
+            ratio = max_width / float(img.width)
+            img = img.resize((max_width, max(1, int(img.height * ratio))), PILImage.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=False)
+        return buf.getvalue(), thumb, box, delta
 
     @staticmethod
     def _clean_kwargs(args: dict[str, Any], allowed: set[str]) -> dict[str, Any]:

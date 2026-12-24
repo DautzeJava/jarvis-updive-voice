@@ -32,9 +32,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_echo_gate": True,
     "enable_chimes": True,
     "enable_pc_control": True,
-    "enable_screen_vision": False,
+    "enable_screen_vision": True,
     "screen_fps": 0.5,
     "enable_overlay": True,
+    "hud_enabled": True,
+    "hud_monitor": "primary",      # "primary" | "left" | "right" | "top" | "bottom" | "1" | "2" | "3"
+    "hud_corner": "top_right",     # "top_left" | "top_right" | "bottom_left" | "bottom_right"
+    "hud_opacity": 0.92,
     "confirm_destructive": True,
     "show_console": False,
     "smart_screen_tokens": True,
@@ -60,7 +64,15 @@ def _clamp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out["post_standby_cooldown"] = max(0.5, min(15.0, float(out.get("post_standby_cooldown", 3.5))))
     out["min_speech_rms"] = max(0, min(3000, int(out.get("min_speech_rms", 280))))
     out["screen_fps"] = max(0.2, min(2.0, float(out.get("screen_fps", 0.5))))
-    out["startup_delay_seconds"] = max(0, min(30, int(out.get("startup_delay_seconds", 2))))
+    out["startup_delay_seconds"] = max(0, min(30, int(out.get("startup_delay_seconds", 3))))
+    out["hud_enabled"] = bool(out.get("hud_enabled", True))
+    out["hud_opacity"] = max(0.50, min(1.0, float(out.get("hud_opacity", 0.92))))
+    if out.get("hud_corner") not in ("top_left", "top_right", "bottom_left", "bottom_right"):
+        out["hud_corner"] = "top_right"
+    hm = str(out.get("hud_monitor", "primary")).strip().lower()
+    if hm not in ("primary", "left", "right", "top", "bottom", "1", "2", "3"):
+        hm = "primary"
+    out["hud_monitor"] = hm
 
     if out.get("startup_behavior") not in ("prompt", "wake_word", "always_live"):
         out["startup_behavior"] = "wake_word"

@@ -1,15 +1,14 @@
-"""Consolidated Single-Source-of-Truth ToolRegistry (18 Super-Cohesive BLOCKING Tools).
+"""Consolidated Single-Source-of-Truth ToolRegistry (20 Super-Cohesive BLOCKING Tools).
 
-Architecture v2.0:
-- Cuts declaration overhead by ~42% (31 -> 18 cohesive tools) while ADDING:
-  * Persistent local SQLite FTS5 memory (`memory_action`)
-  * Universal document reading via Microsoft MarkItDown + PyMuPDF (`document_action`)
-  * Safe Recycle Bin (`send2trash`) + ZIP archive inspect/extract (`file_action`)
-  * WinRT SMTC Media Now-Playing + Wi-Fi/Bluetooth Radios + Dark Mode + Notifications (`system_control`)
-  * Multi-monitor window snapping & moving (`window_action`)
-  * 3-Tier UI Control (`agent-desktop` Rust CLI + `batch` -> COM `IUIAutomation6` -> WinRT OCR) (`inspect_screen`, `interact_ui`)
-- Enforces STOP checks, Native-First Policy, central JSON output compaction (`tools/compaction.py`),
-  PDF page-count tie-breaker (1-turn open!), and full backward-compatible legacy tool aliases.
+Architecture v3.0:
+- Always-on-top multi-monitor HUD + sub-second instant display canvas (`hud_display`: cards, math plots,
+  diagrams, bar charts, checklists, images, annotations, Paint export, voice repositioning)
+- True Butler / Majordome suite (`butler_action`: daily briefing, persistent tasks, timed reminders,
+  smart multi-action scenes, Pomodoro, Clipboard Butler, 0-token background watchdog)
+- 3-Phase Parallel Swarm Research (`web_research(mode='swarm_research')`: Web + local memory + local PDFs -> Helium)
+- Persistent local SQLite FTS5 memory (`memory_action`), Universal document reading (`document_action`),
+  Safe Recycle Bin + ZIP (`file_action`), WinRT SMTC Media & Radios (`system_control`), Multi-monitor
+  `window_action`, 3-Tier UI Control (`inspect_screen`, `interact_ui`), and full legacy aliases.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ from google.genai import types
 
 from tools import agent_desktop_client as ad_client
 from tools.browser_window import browser_action, scroll_active_window, window_action
+from tools.butler import butler_action
 from tools.compaction import compact_result as _compact_result  # re-exported for tests
 from tools.document_control import DocumentController
 from tools.guardrails import check_keyboard_policy
@@ -39,7 +39,7 @@ from tools.system_control import (
     theme_control,
 )
 from tools.ui_control import click_ui_element, list_ui_controls, type_into_field
-from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate
+from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate, swarm_research
 from tools.win32_input import (
     capture_window_thumbnail_gray,
     compute_delta_pct,
@@ -89,7 +89,7 @@ def _clean_kwargs(args: dict[str, Any], schema_params: dict[str, Any]) -> dict[s
 
 
 class ToolRegistry:
-    """Central registry exposing 18 consolidated BLOCKING tools (+ full legacy alias dispatch)."""
+    """Central registry exposing 20 consolidated BLOCKING tools (+ full legacy alias dispatch)."""
 
     def __init__(self, bridge: Any) -> None:
         self.bridge = bridge
@@ -106,10 +106,7 @@ class ToolRegistry:
         return self._specs.get(name)
 
     def build_declarations(self, include_standby: bool = True) -> list[types.FunctionDeclaration]:
-        hidden: set[str] = set()
-        if not bool(getattr(self.bridge, "overlay", None)):
-            hidden.add("overlay_annotation")
-        decls = [spec.to_declaration() for name, spec in self._specs.items() if name not in hidden]
+        decls = [spec.to_declaration() for spec in self._specs.values()]
         if include_standby:
             decls.append(
                 types.FunctionDeclaration(
@@ -173,6 +170,9 @@ class ToolRegistry:
             return "raw_input", {"kind": "mouse", **a}
         if name == "keyboard_action":
             return "raw_input", {"kind": "keyboard", **a}
+        if name == "overlay_annotation":
+            act = str(a.pop("action", "draw")).strip().lower()
+            return "hud_display", {"action": "hide" if act == "clear" else "annotate", **a}
         return name, a
 
     def execute(self, name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
@@ -445,6 +445,14 @@ class ToolRegistry:
     def _handle_web_research(self, args: dict[str, Any]) -> dict[str, Any]:
         mode = str(args.get("mode") or "search").strip().lower()
         target = str(args.get("query_or_url") or "").strip()
+        if mode == "swarm_research":
+            return swarm_research(
+                query=target,
+                detail_level=str(args.get("detail_level") or "concise"),
+                navigator=self.bridge.navigator,
+                doc_controller=self.docs,
+                bridge=self.bridge,
+            )
         if mode in ("search", "deep_search"):
             return perplexity_search(
                 query=target,
@@ -529,14 +537,108 @@ class ToolRegistry:
         result["verified"] = bool(win_changed or visual_changed)
         return result
 
-    def _handle_overlay_annotation(self, args: dict[str, Any]) -> dict[str, Any]:
-        act = str(args.get("action", "draw")).strip().lower()
-        if act == "clear":
-            return self.bridge.clear_annotations()
-        draw_args = {k: v for k, v in args.items() if k != "action"}
-        if "kind" not in draw_args or "x" not in draw_args or "y" not in draw_args:
-            return {"ok": False, "verified": False, "error": "action='draw' exige kind, x et y."}
-        return self.bridge.draw_annotation(**draw_args)
+    def _handle_hud_display(self, args: dict[str, Any]) -> dict[str, Any]:
+        hud = getattr(self.bridge, "hud", None)
+        act = str(args.get("action") or "card").strip().lower()
+
+        if act == "status":
+            if hud is not None:
+                return hud.get_status()
+            return {"ok": True, "verified": True, "running": False, "message": "HUD non démarré."}
+
+        if act == "hide":
+            res = hud.hide_display(target=str(args.get("target") or "all")) if hud is not None else {"ok": True, "verified": True}
+            if getattr(self.bridge, "overlay", None):
+                self.bridge.clear_annotations()
+            return res
+
+        if act == "move":
+            if hud is None:
+                return {"ok": False, "verified": False, "error": "HUD non démarré."}
+            res = hud.reconfigure(
+                monitor=args.get("monitor"),
+                corner=args.get("corner"),
+                opacity=args.get("opacity"),
+            )
+            if res.get("ok"):
+                try:
+                    from config_manager import load_config, save_config
+
+                    cfg = load_config()
+                    if args.get("monitor"):
+                        cfg["hud_monitor"] = hud.monitor
+                    if args.get("corner"):
+                        cfg["hud_corner"] = hud.corner
+                    if args.get("opacity") is not None:
+                        cfg["hud_opacity"] = hud.opacity
+                    save_config(cfg)
+                except Exception:
+                    pass
+            return res
+
+        if act == "annotate":
+            if hud is not None and hud.get_status().get("running"):
+                return hud.show_annotation(
+                    kind=str(args.get("kind") or "box"),
+                    x=int(args.get("x") or 100),
+                    y=int(args.get("y") or 100),
+                    width=int(args.get("width") or 220),
+                    height=int(args.get("height") or 120),
+                    to_x=args.get("to_x"),
+                    to_y=args.get("to_y"),
+                    label=args.get("label"),
+                    color=str(args.get("color") or "#38BDF8"),
+                    ttl_seconds=float(args.get("ttl_seconds") or 4.0),
+                )
+            draw_args = {k: v for k, v in args.items() if k in ("kind", "x", "y", "width", "height", "label")}
+            if "kind" not in draw_args or "x" not in draw_args or "y" not in draw_args:
+                return {"ok": False, "verified": False, "error": "annotate exige kind, x et y."}
+            return self.bridge.draw_annotation(**draw_args)
+
+        if hud is None or not hud.get_status().get("running"):
+            return {"ok": False, "verified": False, "error": "Le HUD Jarvis est désactivé ou non démarré."}
+
+        if act == "card":
+            return hud.show_card(
+                title=str(args.get("title") or "Jarvis"),
+                body=str(args.get("body") or ""),
+                bullets=args.get("bullets"),
+                code=args.get("code"),
+                subtitle=args.get("subtitle"),
+                monitor=args.get("monitor"),
+                position=str(args.get("position") or "near_hud"),
+                ttl_seconds=float(args.get("ttl_seconds") or 25.0),
+                pinned=bool(args.get("pinned", False)),
+            )
+
+        if act in ("diagram", "plot", "bar_chart", "checklist"):
+            return hud.show_diagram(
+                title=str(args.get("title") or "Visuel Jarvis"),
+                kind=act,
+                shapes=args.get("shapes"),
+                functions=args.get("functions"),
+                x_range=args.get("x_range"),
+                bars=args.get("bars"),
+                items=args.get("items"),
+                width=int(args.get("width") or 560),
+                height=int(args.get("height") or 380),
+                monitor=args.get("monitor"),
+                position=str(args.get("position") or "near_hud"),
+                ttl_seconds=float(args.get("ttl_seconds") or 45.0),
+                pinned=bool(args.get("pinned", False)),
+            )
+
+        if act == "image":
+            return hud.show_image(
+                image_path=str(args.get("image_path") or ""),
+                title=args.get("title"),
+                monitor=args.get("monitor"),
+                position=str(args.get("position") or "near_hud"),
+                ttl_seconds=float(args.get("ttl_seconds") or 35.0),
+                pinned=bool(args.get("pinned", False)),
+            )
+
+        return {"ok": False, "verified": False, "error": f"Action hud_display inconnue : '{act}'"}
 
     def _register_all(self) -> None:
         # 1. Audio (standalone: #1 most frequent voice command)
@@ -904,19 +1006,20 @@ class ToolRegistry:
             )
         )
 
-        # 13. Unified Web Research (Perplexity + Firecrawl + DuckDuckGo + isolated Playwright)
+        # 13. Unified Web & Parallel Swarm Research (Perplexity + Firecrawl + DuckDuckGo + Swarm + Playwright)
         self.register(
             ToolSpec(
                 name="web_research",
                 domain="web_agent",
                 mutating=False,
-                description="Real-time cited web search (search/deep_search) or webpage Markdown/links extraction (scrape/map).",
+                description="Real-time cited web search (search/deep_search), parallel multi-source research swarm (swarm_research: Web+Memory+PDFs->Helium+HUD card), or webpage Markdown/links (scrape/map).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "mode": {"type": "STRING", "enum": ["search", "deep_search", "scrape", "map"]},
+                        "mode": {"type": "STRING", "enum": ["search", "deep_search", "swarm_research", "scrape", "map"]},
                         "query_or_url": {"type": "STRING"},
                         "recency": {"type": "STRING", "enum": ["hour", "day", "week", "month", "year"]},
+                        "detail_level": {"type": "STRING", "enum": ["concise", "detailed"]},
                         "max_chars": {"type": "INTEGER"},
                     },
                     "required": ["mode", "query_or_url"],
@@ -1028,26 +1131,100 @@ class ToolRegistry:
             )
         )
 
-        # Optional overlay (only exposed when bridge.overlay is actually active!)
+        # 18. Sub-Second Floating HUD Display Canvas + Paint Export + HUD Repositioning
         self.register(
             ToolSpec(
-                name="overlay_annotation",
-                domain="gui",
+                name="hud_display",
+                domain="hud",
                 mutating=True,
-                description="Draw or clear visual highlights on UpDive overlay.",
+                read_only_actions=frozenset({"status"}),
+                description="Instant (<30ms) floating visual display without stealing focus (with 1-click Copy/Pin/Paint button): card (text/bullets/code), plot (math curves e.g. sin(x)), diagram (shapes/arrows), bar_chart, checklist, image, annotate, move (monitor/corner/opacity), hide, status.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
-                        "action": {"type": "STRING", "enum": ["draw", "clear"]},
+                        "action": {
+                            "type": "STRING",
+                            "enum": ["card", "diagram", "plot", "bar_chart", "checklist", "image", "annotate", "move", "hide", "status"],
+                        },
+                        "title": {"type": "STRING"},
+                        "subtitle": {"type": "STRING"},
+                        "body": {"type": "STRING"},
+                        "bullets": {"type": "ARRAY", "items": {"type": "STRING"}},
+                        "code": {"type": "STRING"},
+                        "functions": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For plot: [{expr:'sin(x)', label:'sin', color:'#38BDF8'}]"},
+                        "x_range": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+                        "shapes": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For diagram: [{type:'rect'|'oval'|'arrow'|'line'|'text', x, y, w, h, text, color}]"},
+                        "bars": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For bar_chart: [{label:'A', value:42, color:'#38BDF8'}]"},
+                        "items": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For checklist: [{text:'...', done:false}]"},
+                        "image_path": {"type": "STRING"},
                         "kind": {"type": "STRING", "enum": ["box", "circle", "arrow", "label"]},
                         "x": {"type": "INTEGER"},
                         "y": {"type": "INTEGER"},
+                        "to_x": {"type": "INTEGER"},
+                        "to_y": {"type": "INTEGER"},
                         "width": {"type": "INTEGER"},
                         "height": {"type": "INTEGER"},
                         "label": {"type": "STRING"},
+                        "color": {"type": "STRING"},
+                        "monitor": {"type": "STRING", "description": "primary, left, right, top, bottom, or 1..3"},
+                        "corner": {"type": "STRING", "enum": ["top_right", "top_left", "bottom_right", "bottom_left"]},
+                        "opacity": {"type": "NUMBER"},
+                        "position": {"type": "STRING", "enum": ["near_hud", "center"]},
+                        "ttl_seconds": {"type": "NUMBER"},
+                        "pinned": {"type": "BOOLEAN"},
+                        "target": {"type": "STRING", "enum": ["all", "card", "annotation"]},
                     },
                     "required": ["action"],
                 },
-                handler=self._handle_overlay_annotation,
+                handler=self._handle_hud_display,
+            )
+        )
+
+        # 19. True Butler / Majordome Suite (Briefing, Tasks, Reminders, Smart Scenes, Pomodoro, Clipboard Butler)
+        self.register(
+            ToolSpec(
+                name="butler_action",
+                domain="butler",
+                mutating=True,
+                read_only_actions=frozenset({"briefing", "task_list", "reminder_list", "scene_list", "pomodoro_status"}),
+                description="Majordome assistant: briefing (weather/date/battery/tasks/reminders/notifications + HUD), task_add/list/done, reminder_set/list/cancel (due e.g. '+15m','14h30','demain 8h'), scene_run/save/list (etude/focus/travail/nuit/detente), pomodoro_start/stop/status, clipboard_butler (inspect/summarize/translate/explain/clean/extract_links/extract_tasks).",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {
+                            "type": "STRING",
+                            "enum": [
+                                "briefing",
+                                "task_add",
+                                "task_list",
+                                "task_done",
+                                "reminder_set",
+                                "reminder_list",
+                                "reminder_cancel",
+                                "scene_run",
+                                "scene_save",
+                                "scene_list",
+                                "pomodoro_start",
+                                "pomodoro_stop",
+                                "pomodoro_status",
+                                "clipboard_butler",
+                            ],
+                        },
+                        "title": {"type": "STRING", "description": "Task/reminder label or scene name (etude, focus, travail, nuit, detente)"},
+                        "due": {"type": "STRING", "description": "Time spec: '+15m', '+1h30', '14h30', 'demain 8h'"},
+                        "priority": {"type": "STRING", "enum": ["low", "normal", "high"]},
+                        "repeat": {"type": "STRING", "enum": ["none", "daily", "weekdays", "weekly"]},
+                        "id": {"type": "INTEGER"},
+                        "city": {"type": "STRING"},
+                        "subaction": {"type": "STRING", "enum": ["inspect", "summarize", "translate", "explain", "clean", "extract_links", "extract_tasks"]},
+                        "scene_config": {"type": "OBJECT"},
+                        "work_minutes": {"type": "INTEGER"},
+                        "break_minutes": {"type": "INTEGER"},
+                        "show_hud": {"type": "BOOLEAN"},
+                        "copy_result": {"type": "BOOLEAN"},
+                    },
+                    "required": ["action"],
+                },
+                handler=lambda a: butler_action(**a, bridge=self.bridge),
             )
         )
