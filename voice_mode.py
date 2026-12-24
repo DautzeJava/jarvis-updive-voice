@@ -118,7 +118,10 @@ class JarvisLiveAssistant:
         hud_enabled: bool = True,
         hud_monitor: str = "primary",
         hud_corner: str = "top_right",
-        hud_opacity: float = 0.92,
+        hud_opacity: float = 0.80,
+        hud_card_opacity: float = 0.60,
+        hud_font_scale: float = 1.15,
+        hud_acrylic: bool = False,
         debug_wake: bool = False,
     ) -> None:
         self.wake_word = wake_word
@@ -155,6 +158,9 @@ class JarvisLiveAssistant:
             monitor=hud_monitor,
             corner=hud_corner,
             opacity=hud_opacity,
+            card_opacity=hud_card_opacity,
+            font_scale=hud_font_scale,
+            acrylic=hud_acrylic,
             on_toggle_live=self._hud_toggle_live,
             on_toggle_vision=self._hud_toggle_vision,
         )
@@ -460,8 +466,9 @@ class JarvisLiveAssistant:
             "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name).\n"
             "VÉRIFICATION VISUELLE OBLIGATOIRE : si l'utilisateur doute ou contredit ('tu l'as pas affiché', 'tu y es pas', 'tu hallucines', 't'es sûr ?'), "
             "ne réponds JAMAIS 'oui/si' de mémoire ni sur le seul OCR : appelle D'ABORD verify_screen_visual(expectation=...).\n"
-            "AFFICHAGE INSTANTANÉ (<30ms) & MAJORDOME : pour afficher une formule, un schéma, un graphe mathématique, du code, une checklist ou un résumé visuel (avec bouton Paint intégré), "
-            "appelle hud_display (card/plot/diagram/bar_chart/checklist/image/move/hide) sans voler le focus ; "
+            "AFFICHAGE MODULAIRE (<30ms), LATEX & MAJORDOME : pour afficher une formule physique/math (toujours en LaTeX pur via formulas=[...] ou $$...$$, ex. loi de Gauss), un schéma, un graphe, du code ou une checklist en fenêtre translucide déplaçable (avec bouton Paint intégré), "
+            "appelle hud_display (card/plot/diagram/bar_chart/checklist/image) ; "
+            "si l'utilisateur demande 'écris plus grand/plus petit', 'plus transparent', 'flou/acrylic' ou de déplacer/fermer une fenêtre, appelle hud_display(action='style'/'move'/'hide', font_delta='bigger'|'smaller', font_scale=..., opacity=..., acrylic=...) directement sur la fenêtre ouverte ; "
             "pour briefing, tâches, rappels, scènes (étude/focus/travail/nuit/détente), Pomodoro ou presse-papiers intelligent, utilise butler_action ; "
             "pour une recherche approfondie multi-sources (Web + mémoire + PDFs), utilise web_research(mode='swarm_research').\n"
             "EFFICACITÉ : ouvre directement en 1 coup via file_action(action='open', query_or_path=..., page=N) ; "
@@ -1153,7 +1160,10 @@ def main() -> None:
         hud_enabled=(not args.no_hud) and bool(cfg.get("hud_enabled", True)),
         hud_monitor=args.hud_monitor if args.hud_monitor is not None else str(cfg.get("hud_monitor", "primary")),
         hud_corner=args.hud_corner if args.hud_corner is not None else str(cfg.get("hud_corner", "top_right")),
-        hud_opacity=float(cfg.get("hud_opacity", 0.92)),
+        hud_opacity=float(cfg.get("hud_opacity", 0.80)),
+        hud_card_opacity=float(cfg.get("hud_card_opacity", 0.60)),
+        hud_font_scale=float(cfg.get("hud_font_scale", 1.15)),
+        hud_acrylic=bool(cfg.get("hud_acrylic", False)),
         debug_wake=args.debug_wake,
     )
     assistant.run(start_active=args.start_active)

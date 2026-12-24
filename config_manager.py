@@ -38,7 +38,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hud_enabled": True,
     "hud_monitor": "primary",      # "primary" | "left" | "right" | "top" | "bottom" | "1" | "2" | "3"
     "hud_corner": "top_right",     # "top_left" | "top_right" | "bottom_left" | "bottom_right"
-    "hud_opacity": 0.92,
+    "hud_opacity": 0.80,
+    "hud_card_opacity": 0.60,      # True see-through glass translucency for modular cards (0.25..0.96)
+    "hud_font_scale": 1.15,        # Default readable scale for card text & LaTeX equations (0.65..2.60)
+    "hud_acrylic": False,          # Optional native Win11 frosted Acrylic blur (qframelesswindow)
     "confirm_destructive": True,
     "show_console": False,
     "smart_screen_tokens": True,
@@ -66,7 +69,10 @@ def _clamp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out["screen_fps"] = max(0.2, min(2.0, float(out.get("screen_fps", 0.5))))
     out["startup_delay_seconds"] = max(0, min(30, int(out.get("startup_delay_seconds", 3))))
     out["hud_enabled"] = bool(out.get("hud_enabled", True))
-    out["hud_opacity"] = max(0.50, min(1.0, float(out.get("hud_opacity", 0.92))))
+    out["hud_opacity"] = max(0.35, min(1.0, float(out.get("hud_opacity", 0.80))))
+    out["hud_card_opacity"] = max(0.25, min(0.96, float(out.get("hud_card_opacity", 0.60))))
+    out["hud_font_scale"] = max(0.65, min(2.60, float(out.get("hud_font_scale", 1.15))))
+    out["hud_acrylic"] = bool(out.get("hud_acrylic", False))
     if out.get("hud_corner") not in ("top_left", "top_right", "bottom_left", "bottom_right"):
         out["hud_corner"] = "top_right"
     hm = str(out.get("hud_monitor", "primary")).strip().lower()

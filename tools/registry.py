@@ -547,9 +547,55 @@ class ToolRegistry:
             return {"ok": True, "verified": True, "running": False, "message": "HUD non démarré."}
 
         if act == "hide":
-            res = hud.hide_display(target=str(args.get("target") or "all")) if hud is not None else {"ok": True, "verified": True}
-            if getattr(self.bridge, "overlay", None):
+            res = (
+                hud.hide_display(target=str(args.get("target") or "all"), window_id=args.get("window_id"))
+                if hud is not None
+                else {"ok": True, "verified": True}
+            )
+            if getattr(self.bridge, "overlay", None) and not args.get("window_id"):
                 self.bridge.clear_annotations()
+            return res
+
+        if act == "list":
+            if hud is None:
+                return {"ok": False, "verified": False, "error": "HUD non démarré."}
+            return hud.list_windows()
+
+        if act == "arrange":
+            if hud is None:
+                return {"ok": False, "verified": False, "error": "HUD non démarré."}
+            return hud.arrange_windows()
+
+        if act == "style":
+            if hud is None:
+                return {"ok": False, "verified": False, "error": "HUD non démarré."}
+            res = hud.style_window(
+                window_id=args.get("window_id"),
+                font_scale=args.get("font_scale"),
+                font_size=args.get("font_size"),
+                font_delta=args.get("font_delta"),
+                opacity=args.get("opacity"),
+                acrylic=args.get("acrylic"),
+                pinned=args.get("pinned"),
+                title=args.get("title"),
+                body=args.get("body"),
+                formulas=args.get("formulas"),
+                latex=args.get("latex"),
+            )
+            if res.get("ok"):
+                try:
+                    from config_manager import load_config, save_config
+
+                    cfg = load_config()
+                    if res.get("font_scale") is not None:
+                        cfg["hud_font_scale"] = float(res["font_scale"])
+                    if args.get("opacity") is not None:
+                        cfg["hud_card_opacity"] = float(hud.card_opacity)
+                    if args.get("acrylic") is not None:
+                        cfg["hud_acrylic"] = bool(hud.acrylic)
+                    save_config(cfg)
+                except Exception:
+                    pass
             return res
 
         if act == "move":
@@ -559,8 +605,12 @@ class ToolRegistry:
                 monitor=args.get("monitor"),
                 corner=args.get("corner"),
                 opacity=args.get("opacity"),
+                window_id=args.get("window_id"),
+                x=args.get("x"),
+                y=args.get("y"),
+                position=args.get("position"),
             )
-            if res.get("ok"):
+            if res.get("ok") and not args.get("window_id"):
                 try:
                     from config_manager import load_config, save_config
 
@@ -604,11 +654,18 @@ class ToolRegistry:
                 body=str(args.get("body") or ""),
                 bullets=args.get("bullets"),
                 code=args.get("code"),
+                formulas=args.get("formulas"),
+                latex=args.get("latex"),
                 subtitle=args.get("subtitle"),
                 monitor=args.get("monitor"),
                 position=str(args.get("position") or "near_hud"),
-                ttl_seconds=float(args.get("ttl_seconds") or 25.0),
+                ttl_seconds=float(args.get("ttl_seconds") or 45.0),
                 pinned=bool(args.get("pinned", False)),
+                window_id=args.get("window_id"),
+                font_scale=args.get("font_scale"),
+                font_size=args.get("font_size"),
+                opacity=args.get("opacity"),
+                acrylic=args.get("acrylic"),
             )
 
         if act in ("diagram", "plot", "bar_chart", "checklist"):
@@ -624,8 +681,12 @@ class ToolRegistry:
                 height=int(args.get("height") or 380),
                 monitor=args.get("monitor"),
                 position=str(args.get("position") or "near_hud"),
-                ttl_seconds=float(args.get("ttl_seconds") or 45.0),
+                ttl_seconds=float(args.get("ttl_seconds") or 60.0),
                 pinned=bool(args.get("pinned", False)),
+                window_id=args.get("window_id"),
+                font_scale=args.get("font_scale"),
+                opacity=args.get("opacity"),
+                acrylic=args.get("acrylic"),
             )
 
         if act == "image":
@@ -634,8 +695,11 @@ class ToolRegistry:
                 title=args.get("title"),
                 monitor=args.get("monitor"),
                 position=str(args.get("position") or "near_hud"),
-                ttl_seconds=float(args.get("ttl_seconds") or 35.0),
+                ttl_seconds=float(args.get("ttl_seconds") or 45.0),
                 pinned=bool(args.get("pinned", False)),
+                window_id=args.get("window_id"),
+                opacity=args.get("opacity"),
+                acrylic=args.get("acrylic"),
             )
 
         return {"ok": False, "verified": False, "error": f"Action hud_display inconnue : '{act}'"}
@@ -1131,26 +1195,33 @@ class ToolRegistry:
             )
         )
 
-        # 18. Sub-Second Floating HUD Display Canvas + Paint Export + HUD Repositioning
+        # 18. Modular Draggable Translucent HUD Windows + LaTeX SVG + Paint Export
         self.register(
             ToolSpec(
                 name="hud_display",
                 domain="hud",
                 mutating=True,
-                read_only_actions=frozenset({"status"}),
-                description="Instant (<30ms) floating visual display without stealing focus (with 1-click Copy/Pin/Paint button): card (text/bullets/code), plot (math curves e.g. sin(x)), diagram (shapes/arrows), bar_chart, checklist, image, annotate, move (monitor/corner/opacity), hide, status.",
+                read_only_actions=frozenset({"status", "list"}),
+                description="Modular draggable/resizable translucent HUD windows with crisp LaTeX SVG formulas & Paint export (zero focus theft): card (body/bullets/code/formulas/latex), style (live resize text via font_delta='bigger'/'smaller' or font_scale/font_size, adjust opacity/acrylic), plot, diagram, bar_chart, checklist, image, annotate, move, arrange, list, hide, status.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {
                             "type": "STRING",
-                            "enum": ["card", "diagram", "plot", "bar_chart", "checklist", "image", "annotate", "move", "hide", "status"],
+                            "enum": ["card", "style", "diagram", "plot", "bar_chart", "checklist", "image", "annotate", "move", "arrange", "list", "hide", "status"],
                         },
+                        "window_id": {"type": "STRING", "description": "Optional target modular window id or title substring (defaults to latest open window for style/move/hide)"},
                         "title": {"type": "STRING"},
                         "subtitle": {"type": "STRING"},
-                        "body": {"type": "STRING"},
+                        "body": {"type": "STRING", "description": "Supports inline/block LaTeX $$...$$ automatically"},
+                        "formulas": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Pure LaTeX formulas rendered as crisp vector SVG (e.g. '\\oint \\vec{E}\\cdot d\\vec{S} = \\frac{Q_{int}}{\\varepsilon_0}')"},
+                        "latex": {"type": "STRING", "description": "Single main LaTeX formula"},
                         "bullets": {"type": "ARRAY", "items": {"type": "STRING"}},
                         "code": {"type": "STRING"},
+                        "font_scale": {"type": "NUMBER", "description": "Text & LaTeX zoom multiplier (0.65 to 2.6, default 1.15)"},
+                        "font_size": {"type": "INTEGER", "description": "Target body font size in pt (e.g. 18, 24, 30)"},
+                        "font_delta": {"type": "STRING", "enum": ["bigger", "smaller"], "description": "Use for 'écris plus grand' / 'plus petit'"},
+                        "acrylic": {"type": "BOOLEAN", "description": "Enable/disable Windows 11 frosted Acrylic blur"},
                         "functions": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For plot: [{expr:'sin(x)', label:'sin', color:'#38BDF8'}]"},
                         "x_range": {"type": "ARRAY", "items": {"type": "NUMBER"}},
                         "shapes": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For diagram: [{type:'rect'|'oval'|'arrow'|'line'|'text', x, y, w, h, text, color}]"},
@@ -1168,7 +1239,7 @@ class ToolRegistry:
                         "color": {"type": "STRING"},
                         "monitor": {"type": "STRING", "description": "primary, left, right, top, bottom, or 1..3"},
                         "corner": {"type": "STRING", "enum": ["top_right", "top_left", "bottom_right", "bottom_left"]},
-                        "opacity": {"type": "NUMBER"},
+                        "opacity": {"type": "NUMBER", "description": "Glass background opacity (0.25..0.96; default 0.60 see-through)"},
                         "position": {"type": "STRING", "enum": ["near_hud", "center"]},
                         "ttl_seconds": {"type": "NUMBER"},
                         "pinned": {"type": "BOOLEAN"},

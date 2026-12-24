@@ -226,6 +226,9 @@ namespace JarvisLauncher
         [DataMember(Name = "hud_monitor", EmitDefaultValue = true)] public string HudMonitor;
         [DataMember(Name = "hud_corner", EmitDefaultValue = true)] public string HudCorner;
         [DataMember(Name = "hud_opacity", EmitDefaultValue = true)] public double HudOpacity;
+        [DataMember(Name = "hud_card_opacity", EmitDefaultValue = true)] public double HudCardOpacity;
+        [DataMember(Name = "hud_font_scale", EmitDefaultValue = true)] public double HudFontScale;
+        [DataMember(Name = "hud_acrylic", EmitDefaultValue = true)] public bool HudAcrylic;
         [DataMember(Name = "confirm_destructive", EmitDefaultValue = true)] public bool ConfirmDestructive;
         [DataMember(Name = "show_console", EmitDefaultValue = true)] public bool ShowConsole;
         [DataMember(Name = "smart_screen_tokens", EmitDefaultValue = true)] public bool SmartScreenTokens;
@@ -270,7 +273,10 @@ namespace JarvisLauncher
             HudEnabled = true;
             HudMonitor = "primary";
             HudCorner = "top_right";
-            HudOpacity = 0.92;
+            HudOpacity = 0.80;
+            HudCardOpacity = 0.60;
+            HudFontScale = 1.15;
+            HudAcrylic = false;
             ConfirmDestructive = true;
             ShowConsole = false;
             SmartScreenTokens = true;
@@ -305,8 +311,12 @@ namespace JarvisLauncher
             if (string.IsNullOrWhiteSpace(HudMonitor)) HudMonitor = "primary";
             if (HudCorner != "top_right" && HudCorner != "top_left" && HudCorner != "bottom_right" && HudCorner != "bottom_left")
                 HudCorner = "top_right";
-            if (HudOpacity < 0.50) HudOpacity = 0.50;
+            if (HudOpacity < 0.35) HudOpacity = 0.35;
             if (HudOpacity > 1.00) HudOpacity = 1.00;
+            if (HudCardOpacity < 0.25) HudCardOpacity = 0.25;
+            if (HudCardOpacity > 0.96) HudCardOpacity = 0.96;
+            if (HudFontScale < 0.65) HudFontScale = 0.65;
+            if (HudFontScale > 2.60) HudFontScale = 2.60;
         }
 
         public JarvisConfig Clone()
@@ -1147,6 +1157,9 @@ namespace JarvisLauncher
         private DarkComboBox _cbHudMonitor;
         private DarkComboBox _cbHudCorner;
         private ModernSlider _slHudOpacity;
+        private ModernSlider _slHudCardOpacity;
+        private ModernSlider _slHudFontScale;
+        private ModernToggleSwitch _swHudAcrylic;
         private TextBox _tbPerplexityKey;
         private TextBox _tbFirecrawlKey;
 
@@ -1618,8 +1631,8 @@ namespace JarvisLauncher
             _slScreenFps.ValueChanged += (s, e) => { MarkDirty(); };
             c2.Controls.Add(_slScreenFps);
 
-            Panel cHud = CreateCard(page, "HUD Flottant Jarvis (Calque Multi-écrans)", 346, 214);
-            AddRowLabel(cHud, "Afficher le calque HUD permanent", "Pilule par-dessus tes fenêtres + affichage <30ms & Paint", 42);
+            Panel cHud = CreateCard(page, "HUD Modulaire Jarvis (Fenêtres Translucides & LaTeX)", 346, 344);
+            AddRowLabel(cHud, "Afficher le HUD modulaire permanent", "Fenêtres déplaçables, LaTeX vectoriel & bouton Paint", 42);
             _swHudEnabled = new ModernToggleSwitch();
             _swHudEnabled.Location = new Point(482, 48);
             _swHudEnabled.CheckedChanged += (s, e) =>
@@ -1628,6 +1641,9 @@ namespace JarvisLauncher
                 if (_cbHudMonitor != null) _cbHudMonitor.Enabled = en;
                 if (_cbHudCorner != null) _cbHudCorner.Enabled = en;
                 if (_slHudOpacity != null) _slHudOpacity.Enabled = en;
+                if (_slHudCardOpacity != null) _slHudCardOpacity.Enabled = en;
+                if (_slHudFontScale != null) _slHudFontScale.Enabled = en;
+                if (_swHudAcrylic != null) _swHudAcrylic.Enabled = en;
                 MarkDirty();
             };
             cHud.Controls.Add(_swHudEnabled);
@@ -1639,20 +1655,38 @@ namespace JarvisLauncher
             _cbHudMonitor.SelectedIndexChanged += (s, e) => { MarkDirty(); };
             cHud.Controls.Add(_cbHudMonitor);
 
-            AddRowLabel(cHud, "Coin d'ancrage du HUD", "Coin choisi sur l'écran sélectionné", 128);
+            AddRowLabel(cHud, "Coin d'ancrage du HUD", "Coin initial (déplaçable librement à la souris)", 128);
             _cbHudCorner = new DarkComboBox();
             _cbHudCorner.Bounds = new Rectangle(356, 132, 170, 28);
             _cbHudCorner.Items.AddRange(new object[] { "top_right", "top_left", "bottom_right", "bottom_left" });
             _cbHudCorner.SelectedIndexChanged += (s, e) => { MarkDirty(); };
             cHud.Controls.Add(_cbHudCorner);
 
-            AddRowLabel(cHud, "Opacité du calque HUD", "50% à 100% (recommandé : 92%)", 168);
-            _slHudOpacity = new ModernSlider(0.50, 1.00, 0.02, 0.92, "{0:P0}");
+            AddRowLabel(cHud, "Opacité de la pilule HUD", "35% à 100% (recommandé : 80%)", 168);
+            _slHudOpacity = new ModernSlider(0.35, 1.00, 0.05, 0.80, "{0:P0}");
             _slHudOpacity.Location = new Point(256, 170);
             _slHudOpacity.ValueChanged += (s, e) => { MarkDirty(); };
             cHud.Controls.Add(_slHudOpacity);
 
-            Panel c3 = CreateCard(page, "Clés API Web (Perplexity & Firecrawl — optionnelles)", 574, 126);
+            AddRowLabel(cHud, "Translucidité des cartes (voir à travers)", "25% très transparent à 96% opaque (défaut : 60%)", 210);
+            _slHudCardOpacity = new ModernSlider(0.25, 0.96, 0.05, 0.60, "{0:P0}");
+            _slHudCardOpacity.Location = new Point(256, 212);
+            _slHudCardOpacity.ValueChanged += (s, e) => { MarkDirty(); };
+            cHud.Controls.Add(_slHudCardOpacity);
+
+            AddRowLabel(cHud, "Taille du texte & formules LaTeX", "Modifiable aussi à la voix (« écris plus grand »)", 252);
+            _slHudFontScale = new ModernSlider(0.75, 2.40, 0.05, 1.15, "{0:0.00}x");
+            _slHudFontScale.Location = new Point(256, 254);
+            _slHudFontScale.ValueChanged += (s, e) => { MarkDirty(); };
+            cHud.Controls.Add(_slHudFontScale);
+
+            AddRowLabel(cHud, "Flou Acrylic Windows 11 par défaut", "Verre dépoli natif (aussi commutable par carte ✦)", 294);
+            _swHudAcrylic = new ModernToggleSwitch();
+            _swHudAcrylic.Location = new Point(482, 300);
+            _swHudAcrylic.CheckedChanged += (s, e) => { MarkDirty(); };
+            cHud.Controls.Add(_swHudAcrylic);
+
+            Panel c3 = CreateCard(page, "Clés API Web (Perplexity & Firecrawl — optionnelles)", 704, 126);
             AddRowLabel(c3, "Perplexity API Key (Sonar)", "Repli auto sur DuckDuckGo + Swarm gratuit si vide", 40);
             _tbPerplexityKey = new TextBox();
             _tbPerplexityKey.Bounds = new Rectangle(256, 44, 270, 26);
@@ -1676,7 +1710,7 @@ namespace JarvisLauncher
             c3.Controls.Add(_tbFirecrawlKey);
 
             Panel spacer = new Panel();
-            spacer.Bounds = new Rectangle(0, 712, 10, 16);
+            spacer.Bounds = new Rectangle(0, 842, 10, 16);
             spacer.BackColor = Color.Transparent;
             page.Controls.Add(spacer);
 
@@ -1801,9 +1835,15 @@ namespace JarvisLauncher
             SelectComboItem(_cbHudMonitor, _cfg.HudMonitor);
             SelectComboItem(_cbHudCorner, _cfg.HudCorner);
             _slHudOpacity.Value = _cfg.HudOpacity;
+            _slHudCardOpacity.Value = _cfg.HudCardOpacity;
+            _slHudFontScale.Value = _cfg.HudFontScale;
+            _swHudAcrylic.Checked = _cfg.HudAcrylic;
             _cbHudMonitor.Enabled = _cfg.HudEnabled;
             _cbHudCorner.Enabled = _cfg.HudEnabled;
             _slHudOpacity.Enabled = _cfg.HudEnabled;
+            _slHudCardOpacity.Enabled = _cfg.HudEnabled;
+            _slHudFontScale.Enabled = _cfg.HudEnabled;
+            _swHudAcrylic.Enabled = _cfg.HudEnabled;
             _tbPerplexityKey.Text = _cfg.PerplexityApiKey ?? "";
             _tbFirecrawlKey.Text = _cfg.FirecrawlApiKey ?? "";
 
@@ -1856,6 +1896,9 @@ namespace JarvisLauncher
             _cfg.HudMonitor = _cbHudMonitor.SelectedItem != null ? _cbHudMonitor.SelectedItem.ToString() : "primary";
             _cfg.HudCorner = _cbHudCorner.SelectedItem != null ? _cbHudCorner.SelectedItem.ToString() : "top_right";
             _cfg.HudOpacity = Math.Round(_slHudOpacity.Value, 2);
+            _cfg.HudCardOpacity = Math.Round(_slHudCardOpacity.Value, 2);
+            _cfg.HudFontScale = Math.Round(_slHudFontScale.Value, 2);
+            _cfg.HudAcrylic = _swHudAcrylic.Checked;
             _cfg.PerplexityApiKey = _tbPerplexityKey.Text.Trim();
             _cfg.FirecrawlApiKey = _tbFirecrawlKey.Text.Trim();
 

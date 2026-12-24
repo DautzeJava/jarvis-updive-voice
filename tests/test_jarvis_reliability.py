@@ -36,6 +36,7 @@ from tools.butler import (
 )
 from tools.document_control import DocumentController, _resolve_default_pdf_viewer
 from tools.guardrails import TurnActionGuard
+from tools.latex_renderer import render_latex_svg, split_text_and_latex
 from tools.memory_store import close_connection, delete_memory, memory_action, resolve_alias, save_memory, search_memory
 from tools.productivity import archive_action, clipboard_action, timer_alarm
 from tools.reasoning import FAST_MODELS, THINKING_MODELS, deep_think_and_research, get_workspace_context, verify_screen_visual
@@ -440,67 +441,87 @@ def test_web_agents_perplexity_firecrawl_playwright() -> None:
 def test_hud_and_instant_canvas() -> None:
     import time as _time
 
-    fg_before = get_foreground_window_info().get("hwnd")
-    hud = JarvisHUD(enabled=True, monitor="left", corner="top_right", opacity=0.92)
+    # 1. Pure-Python LaTeX SVG renderer (ziamath): Gauss's law, Maxwell-Gauss, mixed prose & currency safety
+    svg_g, gw, gh = render_latex_svg(r"\oint_{\partial \Omega} \vec{E} \cdot d\vec{S} = \frac{Q_{\text{int}}}{\varepsilon_0}", size=28.0)
+    assert svg_g is not None and b"<svg" in svg_g and gw > 40 and gh > 20, "Gauss LaTeX SVG failed!"
+    t_cache = _time.perf_counter()
+    svg_g2, _, _ = render_latex_svg(r"\oint_{\partial \Omega} \vec{E} \cdot d\vec{S} = \frac{Q_{\text{int}}}{\varepsilon_0}", size=28.0)
+    cache_ms = (_time.perf_counter() - t_cache) * 1000.0
+    assert svg_g2 == svg_g and cache_ms < 2.0, f"LaTeX LRU cache slow: {cache_ms}ms"
+
+    segs = split_text_and_latex(r"Loi de Gauss : $$\nabla \cdot \vec{E} = \frac{\rho}{\varepsilon_0}$$ — prix $100.")
+    assert any(k == "latex" and "nabla" in v for k, v in segs), f"Failed to split LaTeX: {segs}"
+    assert not any(k == "latex" and "100" in v for k, v in segs), f"Currency '$100' falsely treated as LaTeX: {segs}"
+
+    # 2. Modular PySide6 + qframelesswindow HUD: multiple independent translucent windows, live font resize, Acrylic, zero focus theft
+    hud = JarvisHUD(enabled=True, monitor="left", corner="top_right", opacity=0.80, card_opacity=0.60, font_scale=1.15)
     try:
         started = hud.start()
-        assert started, "JarvisHUD failed to start!"
-        assert hud.get_status()["running"] is True
+        assert started, "Modular PySide6 JarvisHUD failed to start!"
+        st = hud.get_status()
+        assert st["running"] is True and st["backend"] == "pyside6_qframelesswindow_ziamath"
 
         t0 = _time.perf_counter()
         c_res = hud.show_card(
-            title="Test Rapide Jarvis v3",
-            body="Rendu instantané sans vol de focus.",
-            bullets=["Multi-écrans", "Export Paint 1-clic"],
-            code="E = m * c**2",
-            ttl_seconds=10.0,
+            title="Loi de Gauss (Électrostatique)",
+            body="Flux du champ électrique à travers une surface fermée :",
+            formulas=[
+                r"\oint_{\partial \Omega} \vec{E} \cdot d\vec{S} = \frac{Q_{\text{int}}}{\varepsilon_0}",
+                r"\nabla \cdot \vec{E} = \frac{\rho}{\varepsilon_0}",
+            ],
+            bullets=["Forme intégrale et forme locale (Maxwell-Gauss)"],
+            ttl_seconds=20.0,
         )
         card_ms = (_time.perf_counter() - t0) * 1000.0
-        assert c_res["ok"] and c_res["verified"], f"show_card failed: {c_res}"
+        assert c_res["ok"] and c_res["verified"] and c_res.get("window_id"), f"show_card failed: {c_res}"
+        assert c_res["opacity"] <= 0.65, f"Card should be see-through by default, got opacity={c_res['opacity']}"
+        gauss_wid = c_res["window_id"]
 
+        # Live voice-driven resize ("écris plus grand") + higher translucency + Win11 Acrylic blur!
+        sty = hud.style_window(window_id=gauss_wid, font_delta="bigger", opacity=0.45, acrylic=True)
+        assert sty["ok"] and sty["font_scale"] > 1.30 and abs(sty["opacity"] - 0.45) < 0.02 and sty["acrylic"] is True, f"style_window failed: {sty}"
+
+        # Open a SECOND independent modular window simultaneously!
         t1 = _time.perf_counter()
         p_res = hud.show_diagram(
             title="Graphe sin(x)",
             kind="plot",
             functions=[{"expr": "sin(x)", "label": "sin(x)", "color": "#38BDF8"}],
             x_range=[-6.28, 6.28],
-            ttl_seconds=10.0,
+            ttl_seconds=20.0,
         )
         plot_ms = (_time.perf_counter() - t1) * 1000.0
         assert p_res["ok"] and p_res["verified"], f"show_diagram(plot) failed: {p_res}"
 
-        b_res = hud.show_diagram(
-            title="Comparaison",
-            kind="bar_chart",
-            bars=[{"label": "A", "value": 40}, {"label": "B", "value": 85}],
-            ttl_seconds=10.0,
-        )
-        assert b_res["ok"] and b_res["verified"]
+        lw = hud.list_windows()
+        assert lw["ok"] and lw["count"] == 2, f"Expected 2 simultaneous modular windows, got: {lw}"
 
-        cl_res = hud.show_diagram(
-            title="Checklist",
-            kind="checklist",
-            items=[{"text": "HUD actif", "done": True}, {"text": "Paint prêt", "done": False}],
-            ttl_seconds=10.0,
-        )
-        assert cl_res["ok"] and cl_res["verified"]
+        # Move an individual modular window independently
+        mv_w = hud.reconfigure(window_id=gauss_wid, x=140, y=140)
+        assert mv_w["ok"] and mv_w["window_id"] == gauss_wid
 
         an_res = hud.show_annotation(kind="box", x=120, y=120, width=180, height=90, label="Zone", ttl_seconds=2.0)
         assert an_res["ok"] and an_res["verified"]
 
-        mv_res = hud.reconfigure(monitor="primary", corner="top_right", opacity=0.92)
+        mv_res = hud.reconfigure(monitor="primary", corner="top_right", opacity=0.80)
         assert mv_res["ok"] and mv_res["verified"]
 
+        # Verify ZERO keyboard focus theft by either parent or HUD child process
         fg_after = get_foreground_window_info()
         fg_hwnd = int(fg_after.get("hwnd") or 0)
         fg_pid = ctypes.c_ulong(0)
         if fg_hwnd and os.name == "nt":
             ctypes.windll.user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
-        assert fg_pid.value != os.getpid(), f"HUD stole foreground focus! fg={fg_after} pid={fg_pid.value}"
+        hud_pid = hud._proc.pid if hud._proc is not None else -1
+        assert fg_pid.value not in (os.getpid(), hud_pid), f"HUD stole foreground focus! fg={fg_after} pid={fg_pid.value}"
 
         hide_res = hud.hide_display("all")
-        assert hide_res["ok"]
-        print(f"[PASS] JarvisHUD v3 verified: zero focus theft, negative-coord monitor='left' OK, card={card_ms:.1f}ms, plot={plot_ms:.1f}ms.")
+        assert hide_res["ok"] and hud.list_windows()["count"] == 0
+        print(
+            f"[PASS] Modular PySide6 HUD v4 verified: zero focus theft, 2 independent translucent windows, "
+            f"LaTeX Gauss SVG (cache={cache_ms:.2f}ms), live font zoom ({sty['font_scale']}x) + Acrylic, "
+            f"card={card_ms:.1f}ms, plot={plot_ms:.1f}ms."
+        )
     finally:
         hud.stop()
 
