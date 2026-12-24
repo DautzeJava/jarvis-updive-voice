@@ -291,7 +291,28 @@ class _UiaSession:
         cr.TreeFilter = auto.ControlViewCondition
         cr.AutomationElementMode = uia.AutomationElementMode_Full
 
-        root = auto.ElementFromHandleBuildCache(hwnd, cr)
+        try:
+            root = auto.ElementFromHandleBuildCache(hwnd, cr)
+        except Exception:
+            # Massive Chromium/Opera tabs can reject full-subtree single-RPC build cache (-2147220991);
+            # fall back to bounded shallow child walk (depth <= 5, max 120 nodes).
+            cr_shallow = auto.CreateCacheRequest()
+            for pid in (
+                uia.UIA_ControlTypePropertyId,
+                uia.UIA_NamePropertyId,
+                uia.UIA_AutomationIdPropertyId,
+                uia.UIA_IsEnabledPropertyId,
+                uia.UIA_IsOffscreenPropertyId,
+                uia.UIA_BoundingRectanglePropertyId,
+            ):
+                cr_shallow.AddProperty(pid)
+            cr_shallow.TreeScope = uia.TreeScope_Element | uia.TreeScope_Children
+            cr_shallow.TreeFilter = auto.ControlViewCondition
+            cr_shallow.AutomationElementMode = uia.AutomationElementMode_Full
+            try:
+                root = auto.ElementFromHandleBuildCache(hwnd, cr_shallow)
+            except Exception:
+                return []
         if not root:
             return []
 
@@ -302,7 +323,10 @@ class _UiaSession:
         first_children = root.GetCachedChildren()
         if not first_children or first_children.Length <= 1:
             time.sleep(0.12)
-            root = auto.ElementFromHandleBuildCache(hwnd, cr)
+            try:
+                root = auto.ElementFromHandleBuildCache(hwnd, cr)
+            except Exception:
+                pass
             if not root:
                 return []
             stack = [root]
@@ -539,6 +563,13 @@ def list_ui_controls(
         with _UiaSession() as sess:
             nodes = sess.snapshot_controls(hwnd, interactive_only=True)
     except Exception as exc:
+        # Fallback to agent-desktop Rust CLI if Chromium/Electron COM UIA throws transient IPC COMError!
+        ad_fb = _snapshot_via_agent_desktop(
+            win, norm_filter=norm_filter, tokens=tokens, control_type=control_type, limit=max_out
+        )
+        if ad_fb is not None and ad_fb.get("ok"):
+            ad_fb["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            return ad_fb
         return {"ok": False, "verified": False, "error": f"Erreur UIA : {exc}"}
 
     filtered: list[tuple[float, dict[str, Any]]] = []

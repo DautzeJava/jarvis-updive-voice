@@ -35,4 +35,5 @@ dependencies = [
     "PySideSix-Frameless-Window>=0.7.0",
     "ziamath>=0.12",
     "latex2mathml>=3.77.0",
+    "ddgs>=9.0.0",
 ]

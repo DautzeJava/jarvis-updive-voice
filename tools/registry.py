@@ -40,6 +40,7 @@ from tools.system_control import (
 )
 from tools.ui_control import click_ui_element, list_ui_controls, type_into_field
 from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate, swarm_research
+from tools.web_images import pull_web_image
 from tools.win32_input import (
     capture_window_thumbnail_gray,
     compute_delta_pct,
@@ -648,7 +649,40 @@ class ToolRegistry:
         if hud is None or not hud.get_status().get("running"):
             return {"ok": False, "verified": False, "error": "Le HUD Jarvis est désactivé ou non démarré."}
 
+        if act == "web_image":
+            q = str(args.get("image_query") or args.get("title") or "").strip()
+            pulled = pull_web_image(q)
+            if not pulled.get("ok"):
+                return pulled
+            res = hud.show_image(
+                image_path=pulled["image_path"],
+                title=str(args.get("title") or pulled.get("title") or q),
+                caption=f"{pulled.get('title') or q} ({pulled.get('source')})",
+                is_photo=pulled.get("source") != "Wikimedia Commons",
+                body=str(args.get("body") or ""),
+                formulas=args.get("formulas"),
+                monitor=args.get("monitor"),
+                position=str(args.get("position") or "near_hud"),
+                ttl_seconds=float(args.get("ttl_seconds") or 60.0),
+                pinned=bool(args.get("pinned", False)),
+                window_id=args.get("window_id"),
+                opacity=args.get("opacity"),
+                acrylic=args.get("acrylic"),
+            )
+            res["image_source"] = pulled.get("source")
+            res["image_cached"] = pulled.get("cached", False)
+            return res
+
         if act == "card":
+            img_path = args.get("image_path")
+            img_caption = None
+            img_is_photo = False
+            if args.get("image_query") and not img_path:
+                pulled = pull_web_image(str(args["image_query"]))
+                if pulled.get("ok"):
+                    img_path = pulled["image_path"]
+                    img_caption = f"{pulled.get('title') or args['image_query']} ({pulled.get('source')})"
+                    img_is_photo = pulled.get("source") != "Wikimedia Commons"
             return hud.show_card(
                 title=str(args.get("title") or "Jarvis"),
                 body=str(args.get("body") or ""),
@@ -656,14 +690,40 @@ class ToolRegistry:
                 code=args.get("code"),
                 formulas=args.get("formulas"),
                 latex=args.get("latex"),
+                mermaid=args.get("mermaid"),
+                functions=args.get("functions"),
+                x_range=args.get("x_range"),
+                shapes=args.get("shapes"),
+                bars=args.get("bars"),
+                items=args.get("items"),
+                image_path=img_path,
+                image_caption=img_caption,
+                image_is_photo=img_is_photo,
                 subtitle=args.get("subtitle"),
                 monitor=args.get("monitor"),
                 position=str(args.get("position") or "near_hud"),
-                ttl_seconds=float(args.get("ttl_seconds") or 45.0),
+                ttl_seconds=float(args.get("ttl_seconds") or 55.0),
                 pinned=bool(args.get("pinned", False)),
                 window_id=args.get("window_id"),
                 font_scale=args.get("font_scale"),
                 font_size=args.get("font_size"),
+                opacity=args.get("opacity"),
+                acrylic=args.get("acrylic"),
+            )
+
+        if act == "mermaid":
+            return hud.show_card(
+                title=str(args.get("title") or "Schéma Jarvis"),
+                body=str(args.get("body") or ""),
+                formulas=args.get("formulas"),
+                latex=args.get("latex"),
+                mermaid=str(args.get("mermaid") or ""),
+                monitor=args.get("monitor"),
+                position=str(args.get("position") or "near_hud"),
+                ttl_seconds=float(args.get("ttl_seconds") or 60.0),
+                pinned=bool(args.get("pinned", False)),
+                window_id=args.get("window_id"),
+                font_scale=args.get("font_scale"),
                 opacity=args.get("opacity"),
                 acrylic=args.get("acrylic"),
             )
@@ -1195,27 +1255,29 @@ class ToolRegistry:
             )
         )
 
-        # 18. Modular Draggable Translucent HUD Windows + LaTeX SVG + Paint Export
+        # 18. Modular Live Scientific Display (KaTeX LaTeX + Mermaid + Plots + Instant Web Image Pull + Paint Export)
         self.register(
             ToolSpec(
                 name="hud_display",
                 domain="hud",
                 mutating=True,
                 read_only_actions=frozenset({"status", "list"}),
-                description="Modular draggable/resizable translucent HUD windows with crisp LaTeX SVG formulas & Paint export (zero focus theft): card (body/bullets/code/formulas/latex), style (live resize text via font_delta='bigger'/'smaller' or font_scale/font_size, adjust opacity/acrylic), plot, diagram, bar_chart, checklist, image, annotate, move, arrange, list, hide, status.",
+                description="Live modular draggable/resizable translucent HUD windows (zero focus theft): card (can combine KaTeX LaTeX formulas + prose + Mermaid diagram + math plot + pulled web image_query all at once!), web_image (instant Wikimedia/DuckDuckGo scientific diagram or photo pull), mermaid (Mermaid.js flowchart/schema), style (resize text via font_delta='bigger'/'smaller' or font_scale/font_size, adjust opacity/acrylic), plot, diagram, bar_chart, checklist, image, annotate, move, arrange, list, hide, status.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {
                             "type": "STRING",
-                            "enum": ["card", "style", "diagram", "plot", "bar_chart", "checklist", "image", "annotate", "move", "arrange", "list", "hide", "status"],
+                            "enum": ["card", "web_image", "mermaid", "style", "diagram", "plot", "bar_chart", "checklist", "image", "annotate", "move", "arrange", "list", "hide", "status"],
                         },
-                        "window_id": {"type": "STRING", "description": "Optional target modular window id or title substring (defaults to latest open window for style/move/hide)"},
+                        "window_id": {"type": "STRING", "description": "Optional target modular window id or title substring"},
                         "title": {"type": "STRING"},
                         "subtitle": {"type": "STRING"},
-                        "body": {"type": "STRING", "description": "Supports inline/block LaTeX $$...$$ automatically"},
-                        "formulas": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Pure LaTeX formulas rendered as crisp vector SVG (e.g. '\\oint \\vec{E}\\cdot d\\vec{S} = \\frac{Q_{int}}{\\varepsilon_0}')"},
+                        "body": {"type": "STRING", "description": "Supports inline/block KaTeX LaTeX $$...$$ automatically"},
+                        "formulas": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Pure LaTeX formulas rendered with KaTeX (e.g. '\\oint_{\\partial\\Omega} \\vec{E}\\cdot d\\vec{S} = \\frac{Q_{\\text{int}}}{\\varepsilon_0}')"},
                         "latex": {"type": "STRING", "description": "Single main LaTeX formula"},
+                        "mermaid": {"type": "STRING", "description": "Mermaid.js diagram code (e.g. 'graph LR; A[Charge Q] --> B[Flux E];')"},
+                        "image_query": {"type": "STRING", "description": "Search & instantly pop a scientific diagram or web image (e.g. 'Gauss law electric flux diagram', 'cycle de Carnot')"},
                         "bullets": {"type": "ARRAY", "items": {"type": "STRING"}},
                         "code": {"type": "STRING"},
                         "font_scale": {"type": "NUMBER", "description": "Text & LaTeX zoom multiplier (0.65 to 2.6, default 1.15)"},

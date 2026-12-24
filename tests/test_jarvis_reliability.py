@@ -45,6 +45,7 @@ from tools.screen_ocr import find_screen_text, is_ocr_available
 from tools.system_control import audio_control, brightness_control, media_control, system_status, theme_control
 from tools.ui_control import _REF_CACHE, CachedRef, list_ui_controls
 from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate, swarm_research
+from tools.web_images import pull_web_image
 from tools.win32_input import INPUT, enumerate_windows, get_foreground_window_info, get_monitors_info, resolve_monitor
 from updive_bridge import UpDiveDesktopBridge
 from voice_mode import (
@@ -441,25 +442,19 @@ def test_web_agents_perplexity_firecrawl_playwright() -> None:
 def test_hud_and_instant_canvas() -> None:
     import time as _time
 
-    # 1. Pure-Python LaTeX SVG renderer (ziamath): Gauss's law, Maxwell-Gauss, mixed prose & currency safety
-    svg_g, gw, gh = render_latex_svg(r"\oint_{\partial \Omega} \vec{E} \cdot d\vec{S} = \frac{Q_{\text{int}}}{\varepsilon_0}", size=28.0)
-    assert svg_g is not None and b"<svg" in svg_g and gw > 40 and gh > 20, "Gauss LaTeX SVG failed!"
-    t_cache = _time.perf_counter()
-    svg_g2, _, _ = render_latex_svg(r"\oint_{\partial \Omega} \vec{E} \cdot d\vec{S} = \frac{Q_{\text{int}}}{\varepsilon_0}", size=28.0)
-    cache_ms = (_time.perf_counter() - t_cache) * 1000.0
-    assert svg_g2 == svg_g and cache_ms < 2.0, f"LaTeX LRU cache slow: {cache_ms}ms"
+    # 1. Instant Web Image Puller (Wikimedia Commons + DuckDuckGo ddgs + local cache)
+    wi = pull_web_image("Gauss law electric flux sphere diagram")
+    assert wi["ok"] and wi["verified"] and Path(wi["image_path"]).is_file(), f"pull_web_image failed: {wi}"
+    wi_cached = pull_web_image("Gauss law electric flux sphere diagram")
+    assert wi_cached["ok"] and wi_cached["cached"] is True and wi_cached["elapsed_ms"] < 20.0, f"Cache failed: {wi_cached}"
 
-    segs = split_text_and_latex(r"Loi de Gauss : $$\nabla \cdot \vec{E} = \frac{\rho}{\varepsilon_0}$$ — prix $100.")
-    assert any(k == "latex" and "nabla" in v for k, v in segs), f"Failed to split LaTeX: {segs}"
-    assert not any(k == "latex" and "100" in v for k, v in segs), f"Currency '$100' falsely treated as LaTeX: {segs}"
-
-    # 2. Modular PySide6 + qframelesswindow HUD: multiple independent translucent windows, live font resize, Acrylic, zero focus theft
+    # 2. Modular PySide6 + QWebEngineView + Offline KaTeX + Offline Mermaid + qframelesswindow HUD
     hud = JarvisHUD(enabled=True, monitor="left", corner="top_right", opacity=0.80, card_opacity=0.60, font_scale=1.15)
     try:
         started = hud.start()
-        assert started, "Modular PySide6 JarvisHUD failed to start!"
+        assert started, "Modular PySide6 WebEngine JarvisHUD failed to start!"
         st = hud.get_status()
-        assert st["running"] is True and st["backend"] == "pyside6_qframelesswindow_ziamath"
+        assert st["running"] is True and st["backend"] == "pyside6_webengine_katex_mermaid"
 
         t0 = _time.perf_counter()
         c_res = hud.show_card(
@@ -469,6 +464,9 @@ def test_hud_and_instant_canvas() -> None:
                 r"\oint_{\partial \Omega} \vec{E} \cdot d\vec{S} = \frac{Q_{\text{int}}}{\varepsilon_0}",
                 r"\nabla \cdot \vec{E} = \frac{\rho}{\varepsilon_0}",
             ],
+            mermaid="graph LR; Q[Charge Q_int] --> E[Champ E] --> Phi[Flux = Q_int / eps0];",
+            image_path=wi["image_path"],
+            image_caption=wi["title"],
             bullets=["Forme intégrale et forme locale (Maxwell-Gauss)"],
             ttl_seconds=20.0,
         )
@@ -518,9 +516,9 @@ def test_hud_and_instant_canvas() -> None:
         hide_res = hud.hide_display("all")
         assert hide_res["ok"] and hud.list_windows()["count"] == 0
         print(
-            f"[PASS] Modular PySide6 HUD v4 verified: zero focus theft, 2 independent translucent windows, "
-            f"LaTeX Gauss SVG (cache={cache_ms:.2f}ms), live font zoom ({sty['font_scale']}x) + Acrylic, "
-            f"card={card_ms:.1f}ms, plot={plot_ms:.1f}ms."
+            f"[PASS] Modular Scientific HUD v5 verified: zero focus theft, 2 independent translucent windows, "
+            f"offline KaTeX + Mermaid + WebImage ({wi['source']}, cache={wi_cached['elapsed_ms']}ms), "
+            f"live font zoom ({sty['font_scale']}x) + Acrylic, card={card_ms:.1f}ms, plot={plot_ms:.1f}ms."
         )
     finally:
         hud.stop()
