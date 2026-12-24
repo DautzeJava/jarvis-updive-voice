@@ -35,6 +35,7 @@ from tools.butler import (
     task_list,
 )
 from tools.document_control import DocumentController, _resolve_default_pdf_viewer
+from tools.dialogue_state import DialogueStateTracker
 from tools.guardrails import TurnActionGuard
 from tools.latex_renderer import render_latex_svg, split_text_and_latex
 from tools.memory_store import close_connection, delete_memory, memory_action, resolve_alias, save_memory, search_memory
@@ -223,7 +224,43 @@ def test_turn_action_guard_and_standby_net() -> None:
     # Standby speech safety net
     assert STANDBY_SPEECH_REGEX.search("Au revoir ! Je me remets en veille.")
     assert STANDBY_SPEECH_REGEX.search("D'accord, je me mets en veille.")
-    print("[PASS] TurnActionGuard (7 vectors incl. User Challenge Screenshot Guard) & Standby Speech safety net verified.")
+
+    # DialogueStateTracker: multi-turn quiz continuity + elliptical follow-up + amnesia catcher + persistence
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        dbp = str(Path(td) / "test_dst.db")
+        try:
+            dst = DialogueStateTracker(db_path=dbp)
+            dst.record_turn(
+                "Fais-moi un quiz sur mon cours de physique électrostatique s'il te plaît",
+                "Voici une question de quiz sur la loi de Coulomb.",
+                tools_used=["hud_display"],
+            )
+            dst.record_tool_event(
+                "hud_display",
+                {"action": "card", "title": "Quiz Express", "body": "Comment varie la force électrostatique si r double ?"},
+                {"ok": True},
+            )
+            assert "électrostatique" in dst.active_topic.lower() or "physique" in dst.active_topic.lower(), f"Bad topic: {dst.active_topic}"
+            assert dst.active_mode == "quiz"
+            assert dst.is_elliptical_followup("Donne-moi une autre question, s'il te plaît.") is True
+
+            # Amnesia catcher catches Jarvis asking "quel sujet ?" on elliptical follow-up!
+            fix = dst.check_amnesia_response(
+                "Donne-moi une autre question, s'il te plaît.",
+                "Souhaitez-vous explorer un sujet scientifique, philosophique, ou plutôt un casse-tête logique ?",
+            )
+            assert fix is not None and "physique" in fix.lower(), f"Amnesia catcher missed: {fix}"
+
+            # Verify persistence across reconnect/standby & compression anchor generation
+            dst2 = DialogueStateTracker(db_path=dbp)
+            assert dst2.active_topic == dst.active_topic and dst2.active_mode == "quiz"
+            anchor = dst2.build_compression_anchor()
+            assert "physique" in anchor.lower() and "NE DONNE JAMAIS LA RÉPONSE" in anchor
+        finally:
+            close_connection()
+    print("[PASS] TurnActionGuard (7 vectors) + DialogueStateTracker (quiz/follow-up continuity & amnesia catcher) verified.")
 
 
 def test_silero_vad_wakeword_silence() -> None:
@@ -404,8 +441,8 @@ async def test_gemini_live_full_config() -> None:
             )
         ),
         context_window_compression=types.ContextWindowCompressionConfig(
-            trigger_tokens=12_000,
-            sliding_window=types.SlidingWindow(target_tokens=5_500),
+            trigger_tokens=38_000,
+            sliding_window=types.SlidingWindow(target_tokens=22_000),
         ),
         session_resumption=types.SessionResumptionConfig(handle=None),
         tools=[types.Tool(function_declarations=decls)],

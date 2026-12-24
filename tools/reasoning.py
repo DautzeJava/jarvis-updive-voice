@@ -98,7 +98,17 @@ def deep_think_and_research(
     if not api_key:
         return {"ok": False, "verified": False, "error": "GEMINI_API_KEY non configurée."}
 
-    input_parts: list[dict[str, Any]] = [{"type": "text", "text": q}]
+    input_parts: list[dict[str, Any]] = []
+    # Inject compact short-term working memory so stateless Helium/Flash-Lite calls NEVER lose the topic!
+    try:
+        from tools.dialogue_state import get_dialogue_state
+
+        conv_ctx = get_dialogue_state().build_prompt_context(max_turns=4, max_chars=420)
+        if conv_ctx and "[CONTEXTE CONVERSATION]" not in q:
+            q = f"[CONTEXTE CONVERSATION RÉCENTE]\n{conv_ctx}\n\n[QUESTION ACTUELLE]\n{q}"
+    except Exception:
+        pass
+    input_parts.append({"type": "text", "text": q})
     screen_attached = False
     if include_screen:
         jpg = _capture_high_res_jpeg()

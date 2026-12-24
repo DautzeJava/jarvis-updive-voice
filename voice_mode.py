@@ -37,6 +37,7 @@ from google.genai import types
 from config_manager import load_config
 from jarvis_hud import JarvisHUD
 from tools.butler import ButlerWatchdog, get_butler_prompt_pulse
+from tools.dialogue_state import get_dialogue_state
 from tools.guardrails import TurnActionGuard
 from tools.screen_awareness import SmartVisionGate
 from updive_bridge import UpDiveDesktopBridge
@@ -170,6 +171,7 @@ class JarvisLiveAssistant:
         self.desktop.hud = self.hud
         self.watchdog = ButlerWatchdog(bridge=self.desktop, enable_chimes=self.enable_chimes)
         self._vision_gate = SmartVisionGate(prefer_window_roi=True)
+        self._dialogue_state = get_dialogue_state()
 
         # Thread-safe audio & mode state (tight standby queue = ~0.96s max so zero stale lag)
         self._mode_lock = threading.Lock()
@@ -449,6 +451,8 @@ class JarvisLiveAssistant:
         butler_line = f"\nMAJORDOME : {butler_pulse}" if butler_pulse else ""
         active_ctx = self._vision_gate.get_compact_context_line()
         active_ctx_line = f"\nCONTEXTE ÉCRAN (0 token vidéo) : {active_ctx}" if active_ctx else ""
+        conv_ctx = self._dialogue_state.build_prompt_context(max_turns=5, max_chars=560)
+        conv_line = f"\nMÉMOIRE CONVERSATION RÉCENTE (sujet implicite) :\n{conv_ctx}" if conv_ctx else ""
         engine_label = "UpDive" if self.desktop.using_updive else "Windows"
         standby_rule = (
             "- Mode Always-Live permanent."
@@ -483,6 +487,10 @@ class JarvisLiveAssistant:
         return (
             f"Tu es Jarvis, majordome et assistant vocal Windows calme, posé, concis et 100% honnête ({engine_label}). {vision_note}\n"
             "STYLE : ton posé, sobre, 1 phrase courte (12-18 mots max) sauf demande détaillée.\n"
+            "CONTINUITÉ CONTEXTUELLE & QUIZ : garde TOUJOURS en mémoire les tours précédents et le sujet actif. "
+            "Si l'utilisateur dit 'une autre', 'encore', 'la suivante', 'continue', 'comme avant' ou 'et le quiz ?', NE REDEMANDE JAMAIS le sujet : enchaîne directement sur le sujet actif ! "
+            "EN MODE QUIZ / QCM : affiche uniquement la question et les choix (A/B/C/D) sur hud_display(action='card') avec formules LaTeX si besoin, "
+            "et NE DONNE JAMAIS LA RÉPONSE avant que l'utilisateur ait répondu ! Ne lance JAMAIS un outil hors-sujet (pomodoro, presse-papiers, fichier d'un autre cours) pendant un quiz.\n"
             "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir exécutée et reçu ok=true & verified=true. "
             "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name).\n"
             "VÉRIFICATION VISUELLE OBLIGATOIRE : si l'utilisateur doute ou contredit ('tu l'as pas affiché', 'tu y es pas', 'tu hallucines', 't'es sûr ?'), "
@@ -496,7 +504,7 @@ class JarvisLiveAssistant:
             "EFFICACITÉ : ouvre directement en 1 coup via file_action(action='open', query_or_path=..., page=N) ; "
             "memory_action(action='save') pour 'souviens-toi'/'note que' ; window_action(..., monitor='left'/'right'/'top'/'primary') sur multi-écran.\n"
             f"{confirm_rule}\n"
-            f"{standby_rule}{mem_line}{butler_line}{active_ctx_line}"
+            f"{standby_rule}{mem_line}{butler_line}{active_ctx_line}{conv_line}"
         )
 
     async def _send_fresh_screen_frame(self, session: Any) -> None:
@@ -590,10 +598,11 @@ class JarvisLiveAssistant:
                             silence_duration_ms=350,
                         )
                     ),
-                    # Tight sliding window compression (prevents 26k->55k token snowball across turns!)
+                    # Calibrated sliding-window compression: baseline with 20 tools is ~13k tokens,
+                    # so target_tokens MUST stay >= 22k to preserve 10+ conversational turns without amnesia!
                     "context_window_compression": types.ContextWindowCompressionConfig(
-                        trigger_tokens=8_000,
-                        sliding_window=types.SlidingWindow(target_tokens=4_000),
+                        trigger_tokens=38_000,
+                        sliding_window=types.SlidingWindow(target_tokens=22_000),
                     ),
                     "session_resumption": types.SessionResumptionConfig(
                         handle=self._resumption_handle
@@ -765,9 +774,12 @@ class JarvisLiveAssistant:
         current_speaker: str | None = None
         turn_output_text: list[str] = []
         turn_user_text: list[str] = []
+        turn_tool_names: list[str] = []
         turn_tool_calls: int = 0
         seen_turn_calls: set[str] = set()
         active_tool_tasks: set[asyncio.Task[Any]] = set()
+        prev_prompt_tokens: int = 0
+        compression_reanchor_needed: bool = False
 
         def _print_stream(speaker: str, delta: str) -> None:
             nonlocal current_speaker
@@ -844,6 +856,8 @@ class JarvisLiveAssistant:
                                     needs_post_frame = True
                             else:
                                 guard.record_outcome(name, "unknown", False, result)
+                            turn_tool_names.append(name)
+                            self._dialogue_state.record_tool_event(name, args, result)
 
                         summary = f"ok={result.get('ok')}, verified={result.get('verified')}"
                         for key in ("volume_after", "brightness_after", "page_opened", "page_after", "matched_name", "method", "visual_matches", "error"):
@@ -887,6 +901,11 @@ class JarvisLiveAssistant:
                     r_tok = getattr(usage, "response_token_count", None)
                     if tot:
                         print(f"\n[Tokens] total={tot} (in={p_tok}, out={r_tok})", flush=True)
+                    if isinstance(p_tok, int) and p_tok > 0:
+                        # Detect server sliding-window eviction drop (>= 7k tokens dropped) -> re-anchor working memory!
+                        if prev_prompt_tokens > 0 and (prev_prompt_tokens - p_tok) >= 7_000:
+                            compression_reanchor_needed = True
+                        prev_prompt_tokens = p_tok
 
                 cancellation = getattr(response, "tool_call_cancellation", None)
                 if cancellation and getattr(cancellation, "ids", None):
@@ -904,8 +923,11 @@ class JarvisLiveAssistant:
                             print("", flush=True)
                             current_speaker = None
                         print("[Live] (Interrompu)", flush=True)
+                        if turn_user_text:
+                            self._dialogue_state.record_turn("".join(turn_user_text), "".join(turn_output_text), tools_used=turn_tool_names)
                         turn_output_text.clear()
                         turn_user_text.clear()
+                        turn_tool_names.clear()
                         turn_tool_calls = 0
                         seen_turn_calls.clear()
                         guard.reset()
@@ -917,6 +939,7 @@ class JarvisLiveAssistant:
                             guard.reset()
                             turn_output_text.clear()
                             turn_user_text.clear()
+                            turn_tool_names.clear()
                             turn_tool_calls = 0
                             seen_turn_calls.clear()
                         turn_user_text.append(in_tx.text)
@@ -947,6 +970,7 @@ class JarvisLiveAssistant:
                             current_speaker = None
 
                         full_spoken = "".join(turn_output_text).strip()
+                        full_user = "".join(turn_user_text).strip()
                         turn_output_text.clear()
 
                         # Safety net: if Jarvis said "je me mets en veille" without calling enter_standby, honor it!
@@ -955,10 +979,15 @@ class JarvisLiveAssistant:
                             pending_standby = True
 
                         if not pending_standby:
-                            correction = guard.evaluate_turn(full_spoken)
+                            # Check both Action Hallucination Guard AND Contextual Amnesia Guard!
+                            amnesia_fix = self._dialogue_state.check_amnesia_response(full_user, full_spoken)
+                            correction = amnesia_fix or guard.evaluate_turn(full_spoken)
+                            if not amnesia_fix:
+                                self._dialogue_state.record_turn(full_user, full_spoken, tools_used=turn_tool_names)
                             if correction:
                                 print(f"[GUARD] {correction}", flush=True)
                                 turn_user_text.clear()
+                                turn_tool_names.clear()
                                 await session.send_client_content(
                                     turns=types.Content(
                                         role="user",
@@ -969,8 +998,21 @@ class JarvisLiveAssistant:
                             else:
                                 guard.reset()
                                 turn_user_text.clear()
+                                turn_tool_names.clear()
                                 turn_tool_calls = 0
                                 seen_turn_calls.clear()
+                                if compression_reanchor_needed:
+                                    compression_reanchor_needed = False
+                                    anchor = self._dialogue_state.build_compression_anchor()
+                                    if anchor:
+                                        print("[Memory] Ré-ancrage silencieux après compression fenêtre.", flush=True)
+                                        await session.send_client_content(
+                                            turns=types.Content(
+                                                role="user",
+                                                parts=[types.Part(text=anchor)],
+                                            ),
+                                            turn_complete=False,
+                                        )
 
                         if pending_standby:
                             deadline = time.monotonic() + 5.0
