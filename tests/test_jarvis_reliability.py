@@ -517,20 +517,29 @@ def test_hud_and_instant_canvas() -> None:
         sty = hud.style_window(window_id=gauss_wid, font_delta="bigger", opacity=0.45, acrylic=True)
         assert sty["ok"] and sty["font_scale"] > 1.30 and abs(sty["opacity"] - 0.45) < 0.02 and sty["acrylic"] is True, f"style_window failed: {sty}"
 
-        # Open a SECOND independent modular window (Interactive Quiz!) + verify zero-overlap study_split tiling!
+        # Open a SECOND independent modular window (Multi-question Interactive Quiz Deck!) + verify zero-overlap study_split tiling!
         t1 = _time.perf_counter()
         p_res = hud.show_card(
-            title="Quiz Électrostatique — Q1",
-            subtitle="PHYS-H-1001",
-            body="Comment varie la force électrostatique si la distance double ?",
-            choices=["Divisée par 2", "Divisée par 4", "Multipliée par 2", "Inchangée"],
-            correct_index=1,
-            explanation="Par la loi de Coulomb, $F \\propto 1/r^2$.",
+            title="Quiz Électrostatique",
+            questions=[
+                {
+                    "body": "Comment varie la force électrostatique si la distance double ?",
+                    "choices": ["Divisée par 2", "Divisée par 4", "Multipliée par 2", "Inchangée"],
+                    "correct_index": 1,
+                    "explanation": "Par la loi de Coulomb, $F \\propto 1/r^2$.",
+                },
+                {
+                    "body": "Quelle unité mesure le champ électrique $E$ ?",
+                    "choices": ["V/m", "A/m", "T", "J/C"],
+                    "correct_index": 0,
+                    "explanation": "$E = -\\nabla V$ s'exprime en V/m (ou N/C).",
+                },
+            ],
             is_quiz=True,
             ttl_seconds=20.0,
         )
         plot_ms = (_time.perf_counter() - t1) * 1000.0
-        assert p_res["ok"] and p_res["verified"], f"show_card(quiz) failed: {p_res}"
+        assert p_res["ok"] and p_res["verified"] and p_res.get("window_id") == "jarvis_quiz", f"show_card(quiz) failed: {p_res}"
 
         arr_res = hud.arrange_windows("study_split")
         assert arr_res["ok"] and arr_res["arranged"] == 2 and arr_res["workspace_layout"] == "study_split"

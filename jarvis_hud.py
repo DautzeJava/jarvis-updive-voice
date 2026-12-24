@@ -63,6 +63,7 @@ class JarvisHUD:
         on_toggle_vision: Callable[[], None] | None = None,
         on_open_settings: Callable[[], None] | None = None,
         on_quick_action: Callable[[str], None] | None = None,
+        on_ui_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.monitor = str(monitor or "primary").strip().lower()
@@ -76,6 +77,7 @@ class JarvisHUD:
         self._on_toggle_vision = on_toggle_vision
         self._on_open_settings = on_open_settings or _signal_launcher_settings
         self._on_quick_action = on_quick_action
+        self._on_ui_event = on_ui_event
 
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
@@ -182,7 +184,7 @@ class JarvisHUD:
                     self._ready.set()
                     continue
                 if "event" in msg:
-                    self._dispatch_ui_event(str(msg["event"]))
+                    self._dispatch_ui_event(str(msg["event"]), msg.get("data") or {})
                     continue
                 rid = msg.get("id")
                 if rid is not None:
@@ -204,7 +206,7 @@ class JarvisHUD:
                         pass
                 self._pending.clear()
 
-    def _dispatch_ui_event(self, ev: str) -> None:
+    def _dispatch_ui_event(self, ev: str, data: dict[str, Any] | None = None) -> None:
         if ev == "toggle_live" and self._on_toggle_live:
             threading.Thread(target=self._on_toggle_live, daemon=True).start()
         elif ev == "toggle_vision" and self._on_toggle_vision:
@@ -213,6 +215,8 @@ class JarvisHUD:
             threading.Thread(target=self._on_open_settings, daemon=True).start()
         elif ev.startswith("quick_") and self._on_quick_action:
             threading.Thread(target=self._on_quick_action, args=(ev,), daemon=True).start()
+        elif self._on_ui_event:
+            threading.Thread(target=self._on_ui_event, args=(ev, dict(data or {})), daemon=True).start()
 
     def _send_raw(self, obj: dict[str, Any]) -> bool:
         proc = self._proc
@@ -356,6 +360,7 @@ class JarvisHUD:
         latex: str | None = None,
         mermaid: str | None = None,
         choices: list[str] | None = None,
+        questions: list[dict[str, Any]] | None = None,
         correct_index: int | None = None,
         explanation: str | None = None,
         layout: str = "auto",
@@ -393,6 +398,7 @@ class JarvisHUD:
                 "latex": latex or "",
                 "mermaid": mermaid or "",
                 "choices": list(choices or [])[:6],
+                "questions": list(questions or [])[:20],
                 "correct_index": correct_index,
                 "explanation": explanation or "",
                 "layout": str(layout or "auto").strip().lower(),

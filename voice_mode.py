@@ -168,6 +168,7 @@ class JarvisLiveAssistant:
             on_toggle_live=self._hud_toggle_live,
             on_toggle_vision=self._hud_toggle_vision,
             on_quick_action=self._hud_quick_action,
+            on_ui_event=self._hud_ui_event,
         )
         self._active_session: Any = None
         self.desktop.hud = self.hud
@@ -291,6 +292,74 @@ class JarvisLiveAssistant:
         else:
             self._wake_event.set()
 
+    def _hud_ui_event(self, event_name: str, data: dict[str, Any]) -> None:
+        """Real-time HTML card click -> Gemini Live trigger (instant quiz auto-advance + voice readout!)."""
+        if event_name not in ("quiz_answer", "quiz_next"):
+            return
+        with self._mode_lock:
+            live = self._in_live_mode
+            loop = self._async_loop
+            sess = self._active_session
+        if not (live and loop is not None and sess is not None):
+            return
+
+        is_correct = data.get("is_correct")
+        auto_adv = bool(data.get("auto_advanced", False))
+        finished = bool(data.get("finished", False))
+        needs_next = bool(data.get("needs_next_from_jarvis", False))
+        title = str(data.get("title") or "Quiz")
+        selected_txt = str(data.get("selected_text") or "")
+
+        turn_complete = True
+        if finished:
+            score = data.get("score", 0)
+            total = data.get("total_questions", 0)
+            msg = (
+                f"[ÉVÉNEMENT CLIC QUIZ EN DIRECT] L'utilisateur vient de terminer « {title} » "
+                f"avec un score de {score}/{total}. Félicite-le très brièvement (1 phrase courte)."
+            )
+        elif auto_adv and isinstance(data.get("next_question"), dict):
+            nq = data["next_question"]
+            n_body = str(nq.get("body") or "")
+            n_sub = str(nq.get("subtitle") or "")
+            msg = (
+                f"[ÉVÉNEMENT CLIC QUIZ EN DIRECT] L'utilisateur a cliqué la bonne réponse ! "
+                f"La question suivante ({n_sub}) est DÉJÀ affichée à l'écran : « {n_body} ». "
+                f"N'appelle PAS hud_display et ne fais aucun commentaire : lis directement cette nouvelle question à voix haute maintenant (sans donner la réponse) !"
+            )
+            self._flush_speaker()
+        elif needs_next or event_name == "quiz_next":
+            sub = str(data.get("subtitle") or "")
+            q_prev = str(data.get("question") or "")
+            msg = (
+                f"[ÉVÉNEMENT CLIC QUIZ EN DIRECT] L'utilisateur vient de valider « {selected_txt} » sur « {title} » ({sub}, Q précédente : {q_prev[:80]}). "
+                f"Enchaîne IMMÉDIATEMENT sans commentaire inutile : appelle hud_display(action='quiz', window_id='jarvis_quiz', ...) pour afficher la question suivante à l'écran ET lis-la directement à voix haute (sans donner la réponse) !"
+            )
+            self._flush_speaker()
+        elif is_correct is False:
+            # Silent context update only so Jarvis knows what was clicked without interrupting!
+            corr_txt = str(data.get("correct_text") or "")
+            msg = f"[INFO UI SILENCIEUSE] L'utilisateur a cliqué « {selected_txt} » (mauvaise réponse, bonne réponse affichée : « {corr_txt} »)."
+            turn_complete = False
+        else:
+            return
+
+        print(f"[Quiz Live] {event_name} (correct={is_correct}, auto_adv={auto_adv}, finished={finished})", flush=True)
+
+        async def _push() -> None:
+            try:
+                await sess.send_client_content(
+                    turns=types.Content(role="user", parts=[types.Part(text=msg)]),
+                    turn_complete=turn_complete,
+                )
+            except Exception:
+                pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_push(), loop)
+        except Exception:
+            pass
+
     def _hud_toggle_vision(self) -> None:
         """Click on HUD eye icon: toggle live active-monitor vision on the fly."""
         self.enable_screen = not self.enable_screen
@@ -334,6 +403,74 @@ class JarvisLiveAssistant:
                 pass
         else:
             self._wake_event.set()
+
+    def _hud_ui_event(self, event_name: str, data: dict[str, Any]) -> None:
+        """Real-time HTML card click -> Gemini Live trigger (instant quiz auto-advance + voice readout!)."""
+        if event_name not in ("quiz_answer", "quiz_next"):
+            return
+        with self._mode_lock:
+            live = self._in_live_mode
+            loop = self._async_loop
+            sess = self._active_session
+        if not (live and loop is not None and sess is not None):
+            return
+
+        is_correct = data.get("is_correct")
+        auto_adv = bool(data.get("auto_advanced", False))
+        finished = bool(data.get("finished", False))
+        needs_next = bool(data.get("needs_next_from_jarvis", False))
+        title = str(data.get("title") or "Quiz")
+        selected_txt = str(data.get("selected_text") or "")
+
+        turn_complete = True
+        if finished:
+            score = data.get("score", 0)
+            total = data.get("total_questions", 0)
+            msg = (
+                f"[ÉVÉNEMENT CLIC QUIZ EN DIRECT] L'utilisateur vient de terminer « {title} » "
+                f"avec un score de {score}/{total}. Félicite-le très brièvement (1 phrase courte)."
+            )
+        elif auto_adv and isinstance(data.get("next_question"), dict):
+            nq = data["next_question"]
+            n_body = str(nq.get("body") or "")
+            n_sub = str(nq.get("subtitle") or "")
+            msg = (
+                f"[ÉVÉNEMENT CLIC QUIZ EN DIRECT] L'utilisateur a cliqué la bonne réponse ! "
+                f"La question suivante ({n_sub}) est DÉJÀ affichée à l'écran : « {n_body} ». "
+                f"N'appelle PAS hud_display et ne fais aucun commentaire : lis directement cette nouvelle question à voix haute maintenant (sans donner la réponse) !"
+            )
+            self._flush_speaker()
+        elif needs_next or event_name == "quiz_next":
+            sub = str(data.get("subtitle") or "")
+            q_prev = str(data.get("question") or "")
+            msg = (
+                f"[ÉVÉNEMENT CLIC QUIZ EN DIRECT] L'utilisateur vient de valider « {selected_txt} » sur « {title} » ({sub}, Q précédente : {q_prev[:80]}). "
+                f"Enchaîne IMMÉDIATEMENT sans commentaire inutile : appelle hud_display(action='quiz', window_id='jarvis_quiz', ...) pour afficher la question suivante à l'écran ET lis-la directement à voix haute (sans donner la réponse) !"
+            )
+            self._flush_speaker()
+        elif is_correct is False:
+            # Silent context update only so Jarvis knows what was clicked without interrupting!
+            corr_txt = str(data.get("correct_text") or "")
+            msg = f"[INFO UI SILENCIEUSE] L'utilisateur a cliqué « {selected_txt} » (mauvaise réponse, bonne réponse affichée : « {corr_txt} »)."
+            turn_complete = False
+        else:
+            return
+
+        print(f"[Quiz Live] {event_name} (correct={is_correct}, auto_adv={auto_adv}, finished={finished})", flush=True)
+
+        async def _push() -> None:
+            try:
+                await sess.send_client_content(
+                    turns=types.Content(role="user", parts=[types.Part(text=msg)]),
+                    turn_complete=turn_complete,
+                )
+            except Exception:
+                pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_push(), loop)
+        except Exception:
+            pass
 
     def _trigger_emergency_stop(self) -> None:
         with self._mode_lock:
@@ -529,8 +666,10 @@ class JarvisLiveAssistant:
             "STYLE : ton posé, sobre, 1 phrase courte (12-18 mots max) sauf demande détaillée.\n"
             "CONTINUITÉ CONTEXTUELLE & QUIZ : garde TOUJOURS en mémoire les tours précédents et le sujet actif. "
             "Si l'utilisateur dit 'une autre', 'encore', 'la suivante', 'continue', 'comme avant' ou 'et le quiz ?', NE REDEMANDE JAMAIS le sujet : enchaîne directement sur le sujet actif ! "
-            "EN MODE QUIZ / QCM : appelle TOUJOURS hud_display(action='quiz', title=..., subtitle=..., body=question, choices=['...', '...', '...', '...'], correct_index=..., explanation=...) avec formules LaTeX si besoin — "
-            "les choix s'affichent automatiquement en cartes interactives cliquables A/B/C/D et l'explication reste masquée jusqu'à la réponse. "
+            "EN MODE QUIZ / QCM : appelle TOUJOURS hud_display(action='quiz', title=..., ...) — "
+            "SI l'utilisateur demande plusieurs questions (ex: 'fais-moi 3 questions'), passe TOUTES les questions en un seul appel dans questions=[{body, choices, correct_index, explanation}, ...] pour que chaque clic sur la bonne réponse passe INSTANTANÉMENT à la suivante ! "
+            "Si tu enchaînes question par question (à l'oral ou après clic), appelle OBLIGATOIREMENT hud_display(action='quiz', ...) pour CHAQUE nouvelle question (ne pose JAMAIS une nouvelle question uniquement à l'oral sans l'afficher !). "
+            "Sur [ÉVÉNEMENT CLIC QUIZ EN DIRECT], enchaîne immédiatement et lis la question suivante sans bavardage. "
             "NE DONNE JAMAIS LA RÉPONSE à l'oral avant que l'utilisateur ait répondu ! Ne lance JAMAIS un outil hors-sujet (pomodoro, presse-papiers, fichier d'un autre cours) pendant un quiz.\n"
             "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir exécutée et reçu ok=true & verified=true. "
             "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name).\n"

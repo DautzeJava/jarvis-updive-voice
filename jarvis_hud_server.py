@@ -40,7 +40,7 @@ os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu-vsync --no-sa
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWebEngineCore import QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication,
@@ -345,6 +345,24 @@ class ModularGlassWindow(QWidget):
 # =============================================================================
 
 
+class _BridgeWebPage(QWebEnginePage):
+    """Intercepts `__JARVIS_UI__:{...}` console messages from card.html for <1 ms HTML->Jarvis events."""
+
+    def __init__(self, parent: Any, on_ui_payload: Any) -> None:
+        super().__init__(parent)
+        self._on_ui_payload = on_ui_payload
+
+    def javaScriptConsoleMessage(self, _level: Any, message: str, _lineNumber: int, _sourceID: str) -> None:
+        if isinstance(message, str) and message.startswith("__JARVIS_UI__:"):
+            raw = message[len("__JARVIS_UI__:"):]
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict) and self._on_ui_payload:
+                    self._on_ui_payload(data)
+            except Exception:
+                pass
+
+
 class ModularCardWindow(ModularGlassWindow):
     """Independent, draggable, resizable translucent scientific display powered by Chromium + KaTeX + Mermaid."""
 
@@ -404,13 +422,14 @@ class ModularCardWindow(ModularGlassWindow):
             hdr.addWidget(b)
         self._root_layout.addLayout(hdr)
 
-        # --- Transparent QWebEngineView (KaTeX + Mermaid + SVG Plots + Web Images) ---
+        # --- Transparent QWebEngineView (KaTeX + Mermaid + SVG Plots + Web Images + Live JS->Jarvis Bridge) ---
         self._web = QWebEngineView(self)
         self._web.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._web.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._web.setStyleSheet("background: transparent;")
         self._web.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-        page = self._web.page()
+        page = _BridgeWebPage(self._web, on_ui_payload=self._on_web_ui_event)
+        self._web.setPage(page)
         page.setBackgroundColor(Qt.GlobalColor.transparent)
         settings = page.settings()
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
@@ -451,6 +470,14 @@ class ModularCardWindow(ModularGlassWindow):
         b.clicked.connect(slot)
         return b
 
+    def _on_web_ui_event(self, data: dict[str, Any]) -> None:
+        ev = str(data.get("event") or "").strip()
+        if not ev:
+            return
+        payload = dict(data)
+        payload.setdefault("window_id", self.window_id)
+        emit_json({"event": ev, "data": payload})
+
     def _on_page_loaded(self, ok: bool) -> None:
         self._page_ready = bool(ok)
         if self._page_ready and self._pending_render is not None:
@@ -466,7 +493,7 @@ class ModularCardWindow(ModularGlassWindow):
         req_layout = str(p.get("layout") or "auto").lower()
         is_split = (req_layout == "split") or (req_layout == "auto" and has_visual and has_text)
         is_bento = bool(p.get("blocks")) or req_layout == "bento"
-        is_quiz = bool(p.get("choices") or p.get("_mode") == "quiz")
+        is_quiz = bool(p.get("questions") or p.get("choices") or p.get("_mode") == "quiz")
 
         work, _dpr = _resolve_monitor_work_qt(p.get("monitor"))
         if is_bento or is_split:
@@ -528,6 +555,7 @@ class ModularCardWindow(ModularGlassWindow):
             "badge",
             "body",
             "choices",
+            "questions",
             "correct_index",
             "explanation",
             "layout",
@@ -639,7 +667,9 @@ class ModularCardWindow(ModularGlassWindow):
     def _build_js_data(self) -> dict[str, Any]:
         p = self.payload
         js_data: dict[str, Any] = {
+            "_window_id": self.window_id,
             "_mode": p.get("_mode") or "card",
+            "title": p.get("title") or "",
             "font_scale": self.font_scale,
             "subtitle": p.get("subtitle") or "",
             "badge": p.get("badge") or "",
@@ -647,6 +677,7 @@ class ModularCardWindow(ModularGlassWindow):
             "blocks": list(p.get("blocks") or []),
             "body": p.get("body") or "",
             "choices": list(p.get("choices") or []),
+            "questions": list(p.get("questions") or []),
             "correct_index": p.get("correct_index"),
             "explanation": p.get("explanation") or "",
             "latex": p.get("latex") or "",
@@ -1537,6 +1568,8 @@ class ModularHudController:
         p["_mode"] = mode
 
         req_id = str(p.get("window_id") or "").strip()
+        if not req_id and mode == "quiz":
+            req_id = "jarvis_quiz"
         existing = self.windows.get(req_id) if req_id else None
         if existing is not None:
             existing.update_from_payload(p)

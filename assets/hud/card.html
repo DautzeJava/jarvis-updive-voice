@@ -244,6 +244,38 @@
     cursor: pointer;
   }
   .reveal-btn:hover { background: rgba(129, 140, 248, 0.36); color: #FFFFFF; }
+  .next-btn {
+    background: rgba(16, 185, 129, 0.24);
+    border: 1px solid rgba(16, 185, 129, 0.65);
+    color: #A7F3D0;
+    border-radius: 8px;
+    padding: 5px 13px;
+    font-size: calc(12.5px * var(--font-scale));
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .next-btn:hover { background: rgba(16, 185, 129, 0.42); color: #FFFFFF; }
+  .quiz-progress {
+    font-size: calc(12px * var(--font-scale));
+    font-weight: 700;
+    color: #38BDF8;
+    letter-spacing: 0.3px;
+  }
+  .quiz-summary {
+    background: rgba(16, 185, 129, 0.16);
+    border: 1.5px solid rgba(16, 185, 129, 0.55);
+    border-radius: 12px;
+    padding: 16px 18px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .quiz-summary-score {
+    font-size: calc(24px * var(--font-scale));
+    font-weight: 800;
+    color: #34D399;
+  }
   .explanation-box {
     display: none;
     background: rgba(16, 185, 129, 0.14);
@@ -446,11 +478,31 @@
     return box;
   }
 
-  function buildQuizNode(prompt, choices, correctIndex, explanation) {
+  // Bidirectional HTML -> Qt -> Jarvis Live event bridge (intercepted by _BridgeWebPage)
+  let _hostWindowId = '';
+  let _hostCardTitle = '';
+  let _hostCardSubtitle = '';
+  let _autoAdvanceTimer = null;
+
+  function emitHostEvent(payload) {
+    try {
+      console.log('__JARVIS_UI__:' + JSON.stringify(payload));
+    } catch (e) {}
+  }
+
+  function buildQuizNode(prompt, choices, correctIndex, explanation, deckState) {
+    if (_autoAdvanceTimer) { clearTimeout(_autoAdvanceTimer); _autoAdvanceTimer = null; }
     const wrap = document.createElement('div');
     wrap.style.display = 'flex';
     wrap.style.flexDirection = 'column';
     wrap.style.gap = '12px';
+
+    if (deckState && deckState.questions && deckState.questions.length > 1) {
+      const prog = document.createElement('div');
+      prog.className = 'quiz-progress';
+      prog.textContent = `Question ${deckState.index + 1} / ${deckState.questions.length}  •  Score : ${deckState.score}`;
+      wrap.appendChild(prog);
+    }
 
     if (prompt) {
       const qEl = document.createElement('div');
@@ -480,6 +532,75 @@
 
     const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
     const cards = [];
+    let answered = false;
+
+    const advanceDeck = (wasCorrect, selectedIdx, selectedTxt, viaButton) => {
+      if (deckState && deckState.questions && deckState.questions.length > 0) {
+        const nextIdx = deckState.index + 1;
+        const total = deckState.questions.length;
+        if (nextIdx < total) {
+          deckState.index = nextIdx;
+          const nextQ = deckState.questions[nextIdx];
+          emitHostEvent({
+            event: viaButton ? 'quiz_next' : 'quiz_answer',
+            window_id: _hostWindowId,
+            title: _hostCardTitle,
+            question_index: nextIdx,
+            total_questions: total,
+            selected_index: selectedIdx,
+            selected_text: selectedTxt,
+            is_correct: wasCorrect,
+            auto_advanced: true,
+            finished: false,
+            score: deckState.score,
+            next_question: {
+              body: nextQ.body || nextQ.question || '',
+              choices: nextQ.choices || [],
+              subtitle: nextQ.subtitle || `Question ${nextIdx + 1} sur ${total}`
+            }
+          });
+          renderDeckQuestion(deckState);
+        } else {
+          emitHostEvent({
+            event: viaButton ? 'quiz_next' : 'quiz_answer',
+            window_id: _hostWindowId,
+            title: _hostCardTitle,
+            question_index: deckState.index,
+            total_questions: total,
+            selected_index: selectedIdx,
+            selected_text: selectedTxt,
+            is_correct: wasCorrect,
+            auto_advanced: false,
+            finished: true,
+            score: deckState.score
+          });
+          renderDeckSummary(deckState);
+        }
+      } else {
+        // Single-question live quiz -> tell Jarvis to immediately display & speak the next question!
+        emitHostEvent({
+          event: viaButton ? 'quiz_next' : 'quiz_answer',
+          window_id: _hostWindowId,
+          title: _hostCardTitle,
+          subtitle: _hostCardSubtitle,
+          question: prompt,
+          selected_index: selectedIdx,
+          selected_text: selectedTxt,
+          is_correct: wasCorrect,
+          auto_advanced: false,
+          finished: false,
+          needs_next_from_jarvis: true
+        });
+      }
+    };
+
+    const nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'next-btn';
+    nextBtn.textContent = (deckState && deckState.index + 1 >= deckState.questions.length) ? 'Voir le score →' : 'Question suivante →';
+    nextBtn.style.display = 'none';
+    nextBtn.onclick = () => advanceDeck(false, -1, '', true);
+
     cleanChoices.forEach((txt, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -495,23 +616,66 @@
       btn.appendChild(tspan);
 
       btn.onclick = () => {
+        if (answered && hasCorrect) return;
         cards.forEach(c => c.classList.remove('selected', 'correct', 'wrong'));
         if (hasCorrect) {
+          answered = true;
           if (idx === correctIndex) {
             btn.classList.add('correct');
+            if (deckState) deckState.score += 1;
+            const hasMoreInDeck = Boolean(deckState && deckState.index + 1 < deckState.questions.length);
+            const isLastInDeck = Boolean(deckState && deckState.index + 1 >= deckState.questions.length);
             statusEl.className = 'quiz-status ok';
-            statusEl.textContent = '✓ Exact ! Bonne réponse (' + letters[idx] + ').';
+            if (hasMoreInDeck) {
+              statusEl.textContent = `✓ Exact (${letters[idx]}) ! Question suivante...`;
+              _autoAdvanceTimer = setTimeout(() => advanceDeck(true, idx, txt, false), 650);
+            } else if (isLastInDeck) {
+              statusEl.textContent = `✓ Exact (${letters[idx]}) ! Calcul du score...`;
+              _autoAdvanceTimer = setTimeout(() => advanceDeck(true, idx, txt, false), 850);
+            } else {
+              statusEl.textContent = `✓ Exact (${letters[idx]}) ! Jarvis passe à la suite...`;
+              advanceDeck(true, idx, txt, false);
+            }
           } else {
             btn.classList.add('wrong');
             cards[correctIndex].classList.add('correct');
             statusEl.className = 'quiz-status err';
-            statusEl.textContent = '✕ Pas tout à fait — la bonne réponse est ' + letters[correctIndex] + '.';
+            statusEl.textContent = '✕ Pas tout à fait — bonne réponse : ' + letters[correctIndex] + '.';
+            nextBtn.style.display = 'inline-block';
+            emitHostEvent({
+              event: 'quiz_answer',
+              window_id: _hostWindowId,
+              title: _hostCardTitle,
+              subtitle: _hostCardSubtitle,
+              question: prompt,
+              selected_index: idx,
+              selected_text: txt,
+              correct_index: correctIndex,
+              correct_text: cleanChoices[correctIndex] || '',
+              is_correct: false,
+              auto_advanced: false,
+              finished: false,
+              needs_next_from_jarvis: false
+            });
           }
           if (explanation) explEl.classList.add('visible');
         } else {
           btn.classList.add('selected');
           statusEl.className = 'quiz-status';
-          statusEl.textContent = 'Choix sélectionné : ' + letters[idx] + ' (dis ta réponse à Jarvis !)';
+          statusEl.textContent = 'Choix envoyé à Jarvis : ' + letters[idx];
+          emitHostEvent({
+            event: 'quiz_answer',
+            window_id: _hostWindowId,
+            title: _hostCardTitle,
+            subtitle: _hostCardSubtitle,
+            question: prompt,
+            selected_index: idx,
+            selected_text: txt,
+            is_correct: null,
+            auto_advanced: false,
+            finished: false,
+            needs_next_from_jarvis: true
+          });
         }
       };
       cards.push(btn);
@@ -522,6 +686,10 @@
     const foot = document.createElement('div');
     foot.className = 'quiz-footer';
     foot.appendChild(statusEl);
+    const btnGroup = document.createElement('div');
+    btnGroup.style.display = 'flex';
+    btnGroup.style.gap = '6px';
+    btnGroup.appendChild(nextBtn);
     if (explanation || hasCorrect) {
       const rbtn = document.createElement('button');
       rbtn.type = 'button';
@@ -531,11 +699,48 @@
         if (hasCorrect) cards[correctIndex].classList.add('correct');
         if (explanation) explEl.classList.toggle('visible');
       };
-      foot.appendChild(rbtn);
+      btnGroup.appendChild(rbtn);
     }
+    foot.appendChild(btnGroup);
     wrap.appendChild(foot);
     if (explanation) wrap.appendChild(explEl);
     return wrap;
+  }
+
+  function renderDeckQuestion(deckState) {
+    const host = deckState.hostEl;
+    if (!host) return;
+    host.innerHTML = '';
+    const q = deckState.questions[deckState.index];
+    if (!q) return;
+    if (deckState.subtitleEl) {
+      deckState.subtitleEl.textContent = q.subtitle || `Question ${deckState.index + 1} sur ${deckState.questions.length}`;
+    }
+    host.appendChild(buildQuizNode(
+      q.body || q.question || '',
+      q.choices || [],
+      Number.isInteger(q.correct_index) ? q.correct_index : null,
+      q.explanation || '',
+      deckState
+    ));
+  }
+
+  function renderDeckSummary(deckState) {
+    const host = deckState.hostEl;
+    if (!host) return;
+    host.innerHTML = '';
+    if (deckState.subtitleEl) deckState.subtitleEl.textContent = 'Quiz terminé';
+    const box = document.createElement('div');
+    box.className = 'quiz-summary';
+    const sc = document.createElement('div');
+    sc.className = 'quiz-summary-score';
+    sc.textContent = `🏆 Score : ${deckState.score} / ${deckState.questions.length}`;
+    const sub = document.createElement('div');
+    sub.className = 'prose';
+    sub.textContent = 'Dis « un autre quiz » ou clique ⚡ Quiz IA dans le Hub pour recommencer.';
+    box.appendChild(sc);
+    box.appendChild(sub);
+    host.appendChild(box);
   }
 
   function buildPlotSvg(data) {
@@ -785,17 +990,23 @@
   };
 
   window.renderCard = function(data) {
+    if (_autoAdvanceTimer) { clearTimeout(_autoAdvanceTimer); _autoAdvanceTimer = null; }
     const root = document.getElementById('root');
     root.innerHTML = '';
+    _hostWindowId = String(data._window_id || '');
+    _hostCardTitle = String(data.title || '');
+    _hostCardSubtitle = String(data.subtitle || '');
     const scale = Math.max(0.65, Math.min(2.6, Number(data.font_scale || 1.12)));
     document.documentElement.style.setProperty('--font-scale', String(scale));
 
-    // Detect explicit OR implicit Quiz/QCM!
+    // Detect multi-question deck OR explicit/implicit single Quiz/QCM!
+    const deckQuestions = Array.isArray(data.questions) && data.questions.length > 0 ? data.questions : null;
     const explicitChoices = Array.isArray(data.choices) && data.choices.length >= 2 ? data.choices : null;
-    const implicitQuiz = (!explicitChoices && data.body) ? parseImplicitQuiz(data.body) : null;
-    const isQuiz = Boolean(explicitChoices || implicitQuiz || data._mode === 'quiz');
+    const implicitQuiz = (!deckQuestions && !explicitChoices && data.body) ? parseImplicitQuiz(data.body) : null;
+    const isQuiz = Boolean(deckQuestions || explicitChoices || implicitQuiz || data._mode === 'quiz');
 
     // Top badge + subtitle row
+    let subtitleEl = null;
     if (isQuiz || data.subtitle || data.badge) {
       const row = document.createElement('div');
       row.className = 'subtitle-row';
@@ -805,11 +1016,12 @@
         bg.textContent = data.badge || '⚡ QUIZ INTERACTIF';
         row.appendChild(bg);
       }
-      if (data.subtitle) {
-        const sub = document.createElement('span');
-        sub.className = 'subtitle';
-        sub.textContent = data.subtitle;
-        row.appendChild(sub);
+      const subTxt = data.subtitle || (deckQuestions ? `Question 1 sur ${deckQuestions.length}` : '');
+      if (subTxt) {
+        subtitleEl = document.createElement('span');
+        subtitleEl.className = 'subtitle';
+        subtitleEl.textContent = subTxt;
+        row.appendChild(subtitleEl);
       }
       root.appendChild(row);
     }
@@ -836,9 +1048,16 @@
     for (const rawTex of formulas) leftNodes.push(buildFormulaNode(rawTex));
 
     if (isQuiz) {
-      const qPrompt = explicitChoices ? (data.body || '') : (implicitQuiz ? implicitQuiz.prompt : (data.body || ''));
-      const qChoices = explicitChoices || (implicitQuiz ? implicitQuiz.choices : []);
-      leftNodes.push(buildQuizNode(qPrompt, qChoices, data.correct_index, data.explanation));
+      if (deckQuestions) {
+        const deckHost = document.createElement('div');
+        const deckState = { questions: deckQuestions, index: 0, score: 0, hostEl: deckHost, subtitleEl: subtitleEl };
+        renderDeckQuestion(deckState);
+        leftNodes.push(deckHost);
+      } else {
+        const qPrompt = explicitChoices ? (data.body || '') : (implicitQuiz ? implicitQuiz.prompt : (data.body || ''));
+        const qChoices = explicitChoices || (implicitQuiz ? implicitQuiz.choices : []);
+        leftNodes.push(buildQuizNode(qPrompt, qChoices, data.correct_index, data.explanation, null));
+      }
     } else if (data.body) {
       const bodyStr = String(data.body).trim();
       const bareLatex = !bodyStr.includes('$') && !bodyStr.includes('\\[') && !bodyStr.includes('\\(')
