@@ -62,6 +62,7 @@ class JarvisHUD:
         on_toggle_live: Callable[[], None] | None = None,
         on_toggle_vision: Callable[[], None] | None = None,
         on_open_settings: Callable[[], None] | None = None,
+        on_quick_action: Callable[[str], None] | None = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.monitor = str(monitor or "primary").strip().lower()
@@ -74,6 +75,7 @@ class JarvisHUD:
         self._on_toggle_live = on_toggle_live
         self._on_toggle_vision = on_toggle_vision
         self._on_open_settings = on_open_settings or _signal_launcher_settings
+        self._on_quick_action = on_quick_action
 
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
@@ -203,15 +205,14 @@ class JarvisHUD:
                 self._pending.clear()
 
     def _dispatch_ui_event(self, ev: str) -> None:
-        cb: Callable[[], None] | None = None
-        if ev == "toggle_live":
-            cb = self._on_toggle_live
-        elif ev == "toggle_vision":
-            cb = self._on_toggle_vision
-        elif ev == "open_settings":
-            cb = self._on_open_settings
-        if cb is not None:
-            threading.Thread(target=cb, daemon=True).start()
+        if ev == "toggle_live" and self._on_toggle_live:
+            threading.Thread(target=self._on_toggle_live, daemon=True).start()
+        elif ev == "toggle_vision" and self._on_toggle_vision:
+            threading.Thread(target=self._on_toggle_vision, daemon=True).start()
+        elif ev == "open_settings" and self._on_open_settings:
+            threading.Thread(target=self._on_open_settings, daemon=True).start()
+        elif ev.startswith("quick_") and self._on_quick_action:
+            threading.Thread(target=self._on_quick_action, args=(ev,), daemon=True).start()
 
     def _send_raw(self, obj: dict[str, Any]) -> bool:
         proc = self._proc
@@ -284,6 +285,31 @@ class JarvisHUD:
 
     def set_vision_active(self, active: bool) -> None:
         self._call("set_vision_active", {"active": bool(active)}, wait=False)
+
+    def set_telemetry(
+        self,
+        *,
+        tokens_total: int = 0,
+        vision_sent: int = 0,
+        vision_saved: int = 0,
+        vision_mode: str = "speech_gated",
+        active_topic: str = "",
+    ) -> None:
+        self._call(
+            "set_telemetry",
+            {
+                "tokens_total": int(tokens_total),
+                "vision_sent": int(vision_sent),
+                "vision_saved": int(vision_saved),
+                "vision_mode": str(vision_mode or "speech_gated"),
+                "active_topic": str(active_topic or ""),
+            },
+            wait=False,
+        )
+
+    def toggle_drawer(self, open: bool | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {} if open is None else {"open": bool(open)}
+        return self._call("toggle_drawer", payload, wait=True)
 
     def reconfigure(
         self,

@@ -16,6 +16,7 @@ Architecture v5.0:
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 from datetime import datetime
 import json
 import math
@@ -28,6 +29,7 @@ import time
 from typing import Any
 
 import numpy as np
+import psutil
 import pyperclip
 
 ROOT = Path(__file__).resolve().parent
@@ -42,6 +44,8 @@ from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -165,10 +169,11 @@ def _resolve_monitor_work_qt(monitor_spec: str | None) -> tuple[QRect, float]:
 
 def _toolbar_btn_style(hover_bg: str = "rgba(56, 189, 248, 0.28)", color: str = "#CBD5E1") -> str:
     return (
-        f"QPushButton {{ background: rgba(30, 41, 59, 135); color: {color}; "
-        f"border: 1px solid rgba(148, 163, 184, 65); border-radius: 6px; "
+        f"QPushButton {{ background: rgba(30, 41, 59, 155); color: {color}; "
+        f"border: 1px solid rgba(148, 163, 184, 75); border-radius: 7px; "
         f"font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; padding: 2px 6px; }}"
-        f"QPushButton:hover {{ background: {hover_bg}; color: #FFFFFF; border-color: rgba(56, 189, 248, 180); }}"
+        f"QPushButton:hover {{ background: {hover_bg}; color: #FFFFFF; border-color: rgba(56, 189, 248, 210); }}"
+        f"QPushButton:pressed {{ background: rgba(56, 189, 248, 0.55); color: #FFFFFF; border-color: #38BDF8; }}"
     )
 
 
@@ -269,6 +274,19 @@ class ModularGlassWindow(QWidget):
         super().showEvent(event)
         if not self._hw_applied:
             self.apply_window_effects()
+
+    def nativeEvent(self, eventType: Any, message: Any) -> tuple[bool, int]:
+        # Win32 WM_MOUSEACTIVATE (0x0021) -> MA_NOACTIVATE (3): guarantees mouse clicks ALWAYS
+        # reach Qt buttons & Chromium HTML controls immediately while stealing 0 keyboard focus.
+        if os.name == "nt":
+            try:
+                if bytes(eventType) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                    msg = wintypes.MSG.from_address(int(message))
+                    if msg.message == 0x0021:
+                        return True, 3
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     def set_glass_style(self, *, opacity: float | None = None, acrylic: bool | None = None) -> None:
         if opacity is not None:
@@ -737,51 +755,340 @@ class ModularCardWindow(ModularGlassWindow):
 
 
 # =============================================================================
-# 3. Persistent Draggable Corner HUD Control Pill
+# 3. Persistent Draggable Corner HUD Control Pill + Dynamic Modular Hub Drawer
 # =============================================================================
 
 
+class ModularHubDrawer(ModularGlassWindow):
+    """Dynamic Island-style pop-out real-time modular command drawer (Widgeto / OpenCluely / A2UI inspired).
+
+    Provides 1-click widgets (Quiz, Briefing, Pomodoro, Analyze, Live Telemetry, Scratchpad),
+    live spatial tiling presets, real-time token/CPU/RAM/Vision Eco telemetry, and a live
+    active-windows manager — all with zero keyboard focus theft.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_quick_action: Any,
+        on_arrange: Any,
+        on_open_telemetry: Any,
+        on_open_memo: Any,
+        on_focus_window: Any,
+        on_close_window: Any,
+        on_close_all: Any,
+        on_hidden: Any = None,
+        bg_opacity: float = 0.86,
+    ) -> None:
+        super().__init__(bg_opacity=bg_opacity, acrylic=False, exclude_capture=True, border_color="#38BDF8", radius=16)
+        self._on_quick_action = on_quick_action
+        self._on_arrange = on_arrange
+        self._on_open_telemetry = on_open_telemetry
+        self._on_open_memo = on_open_memo
+        self._on_focus_window = on_focus_window
+        self._on_close_window = on_close_window
+        self._on_close_all = on_close_all
+        self._on_hidden = on_hidden
+        self._telemetry: dict[str, Any] = {
+            "tokens_total": 0,
+            "vision_sent": 0,
+            "vision_saved": 0,
+            "vision_mode": "speech_gated",
+            "active_topic": "",
+        }
+        self._win_rows: list[QWidget] = []
+
+        self.setFixedWidth(374)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(9)
+
+        # Header
+        hdr = QHBoxLayout()
+        title = QLabel("✦ Hub Modulaire Temps Réel")
+        title.setStyleSheet("color: #F8FAFC; background: transparent; font-family: 'Segoe UI Semibold'; font-size: 11pt; font-weight: 700;")
+        hdr.addWidget(title, 1)
+        self._topic_badge = QLabel("Prêt")
+        self._topic_badge.setStyleSheet(
+            "color: #38BDF8; background: rgba(56, 189, 248, 35); border: 1px solid rgba(56, 189, 248, 90); "
+            "border-radius: 8px; padding: 1px 7px; font-family: 'Segoe UI'; font-size: 8.5pt; font-weight: 600;"
+        )
+        hdr.addWidget(self._topic_badge)
+        btn_x = QPushButton("✕")
+        btn_x.setFixedSize(24, 24)
+        btn_x.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_x.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_x.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(239, 68, 68, 0.45)", color="#FCA5A5"))
+        btn_x.clicked.connect(self.hide)
+        hdr.addWidget(btn_x)
+        root.addLayout(hdr)
+
+        # Live Telemetry Strip (odrasile/ai-usage-widget inspired)
+        self._tele_lbl = QLabel("CPU --% • RAM --% • 0 tok • Éco Vision: 0 tok")
+        self._tele_lbl.setWordWrap(True)
+        self._tele_lbl.setStyleSheet(
+            "color: #CBD5E1; background: rgba(15, 23, 42, 165); border: 1px solid rgba(148, 163, 184, 55); "
+            "border-radius: 9px; padding: 6px 9px; font-family: 'Segoe UI'; font-size: 9pt;"
+        )
+        root.addWidget(self._tele_lbl)
+
+        # Section 1: 1-Click AI & Butler Widgets
+        root.addWidget(self._mk_section_label("WIDGETS & ACTIONS INSTANTANÉES"))
+        wgrid = QGridLayout()
+        wgrid.setSpacing(6)
+        quick_defs = [
+            ("⚡ Quiz IA", "Lancer un quiz interactif sur le sujet en cours", lambda: self._fire_quick("quick_quiz")),
+            ("📋 Briefing", "Afficher le briefing du jour (0 token)", lambda: self._fire_quick("quick_briefing")),
+            ("⏱ Pomodoro", "Démarrer / voir le minuteur Pomodoro (0 token)", lambda: self._fire_quick("quick_pomodoro")),
+            ("📸 Analyser", "Demander à Jarvis d'analyser l'écran actuel", lambda: self._fire_quick("quick_analyze")),
+            ("📊 Télémétrie", "Ouvrir le widget flottant CPU / RAM / Tokens", self._trigger_telemetry_widget),
+            ("📝 Mémo", "Ouvrir une carte pense-bête transparente", self._trigger_memo_widget),
+        ]
+        for idx, (label, tip, fn) in enumerate(quick_defs):
+            b = QPushButton(label)
+            b.setFixedHeight(31)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(56, 189, 248, 0.34)", color="#F1F5F9"))
+            b.clicked.connect(fn)
+            wgrid.addWidget(b, idx // 3, idx % 3)
+        root.addLayout(wgrid)
+
+        # Section 2: Real-Time Spatial Tiling Presets (FancyZones / DuoZone)
+        root.addWidget(self._mk_section_label("DISPOSITION MODULAIRE EN DIRECT"))
+        lgrid = QGridLayout()
+        lgrid.setSpacing(5)
+        layout_defs = [
+            ("✨ Auto", "auto"),
+            ("◫ Étude", "study_split"),
+            ("▥ Côte", "side_by_side"),
+            ("↦ Droite", "dock_right"),
+            ("⊞ Grille", "grid_2x2"),
+            ("◎ Centre", "focus_center"),
+        ]
+        for idx, (label, mode) in enumerate(layout_defs):
+            b = QPushButton(label)
+            b.setFixedHeight(28)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(16, 185, 129, 0.34)", color="#E2E8F0"))
+            b.clicked.connect(lambda _checked=False, m=mode: self._trigger_arrange(m))
+            lgrid.addWidget(b, idx // 3, idx % 3)
+        root.addLayout(lgrid)
+
+        # Section 3: Live Open Modular Windows List
+        win_hdr = QHBoxLayout()
+        self._wins_title = self._mk_section_label("FENÊTRES OUVERTES (0)")
+        win_hdr.addWidget(self._wins_title, 1)
+        self._btn_close_all = QPushButton("Tout fermer")
+        self._btn_close_all.setFixedHeight(22)
+        self._btn_close_all.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_close_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_close_all.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(239, 68, 68, 0.45)", color="#FCA5A5"))
+        self._btn_close_all.clicked.connect(self._on_close_all)
+        self._btn_close_all.setVisible(False)
+        win_hdr.addWidget(self._btn_close_all)
+        root.addLayout(win_hdr)
+
+        self._wins_box = QVBoxLayout()
+        self._wins_box.setSpacing(4)
+        self._empty_lbl = QLabel("Aucune carte active — cliquez un widget ou parlez à Jarvis.")
+        self._empty_lbl.setStyleSheet("color: #94A3B8; background: transparent; font-family: 'Segoe UI'; font-size: 8.5pt; font-style: italic;")
+        self._wins_box.addWidget(self._empty_lbl)
+        root.addLayout(self._wins_box)
+
+        self._feedback_lbl = QLabel("")
+        self._feedback_lbl.setStyleSheet("color: #34D399; background: transparent; font-family: 'Segoe UI Semibold'; font-size: 8.5pt;")
+        self._feedback_lbl.setVisible(False)
+        root.addWidget(self._feedback_lbl)
+
+        self._tele_timer = QTimer(self)
+        self._tele_timer.timeout.connect(self._refresh_telemetry_ui)
+        self._tele_timer.start(2500)
+        self._refresh_telemetry_ui()
+
+    def _mk_section_label(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            "color: #94A3B8; background: transparent; font-family: 'Segoe UI Semibold'; "
+            "font-size: 8pt; letter-spacing: 0.6px; margin-top: 2px;"
+        )
+        return lbl
+
+    def _flash_feedback(self, msg: str) -> None:
+        self._feedback_lbl.setText(msg)
+        self._feedback_lbl.setVisible(True)
+        QTimer.singleShot(2600, lambda: self._feedback_lbl.setVisible(False))
+
+    def _fire_quick(self, ev: str) -> None:
+        self._flash_feedback(f"✓ Action envoyée : {ev.replace('quick_', '')}")
+        self._on_quick_action(ev)
+
+    def _trigger_telemetry_widget(self) -> None:
+        self._on_open_telemetry(self._telemetry)
+        self._flash_feedback("✓ Widget Télémétrie ouvert !")
+
+    def _trigger_memo_widget(self) -> None:
+        self._on_open_memo()
+        self._flash_feedback("✓ Carte Mémo ouverte !")
+
+    def _trigger_arrange(self, mode: str) -> None:
+        res = self._on_arrange(mode)
+        if res.get("arranged", 0) == 0:
+            self._flash_feedback("ℹ Ouvrez au moins une carte pour organiser.")
+        else:
+            self._flash_feedback(f"✓ Disposition : {res.get('workspace_layout', mode)}")
+
+    def update_telemetry(self, data: dict[str, Any]) -> None:
+        for k in ("tokens_total", "vision_sent", "vision_saved", "vision_mode", "active_topic"):
+            if k in data and data[k] is not None:
+                self._telemetry[k] = data[k]
+        self._refresh_telemetry_ui()
+
+    def _refresh_telemetry_ui(self) -> None:
+        if not self.isVisible() and self._telemetry.get("tokens_total", 0) == 0:
+            return
+        try:
+            cpu = int(round(psutil.cpu_percent(interval=None)))
+            ram = int(round(psutil.virtual_memory().percent))
+            bat = psutil.sensors_battery()
+            bat_str = f" • 🔋{int(round(bat.percent))}%" if bat is not None else ""
+        except Exception:
+            cpu, ram, bat_str = 0, 0, ""
+        toks = int(self._telemetry.get("tokens_total") or 0)
+        vsaved = int(self._telemetry.get("vision_saved") or 0)
+        vmode = str(self._telemetry.get("vision_mode") or "speech_gated")
+        self._tele_lbl.setText(
+            f"CPU {cpu}% • RAM {ram}%{bat_str}\n"
+            f"Tokens: {toks:,} • Éco Vision ({vmode}): -{vsaved:,} tok"
+        )
+        topic = str(self._telemetry.get("active_topic") or "").strip()
+        self._topic_badge.setText((topic[:22] + "…") if len(topic) > 23 else (topic or "Prêt"))
+
+    def refresh_windows(self, windows_info: list[dict[str, Any]]) -> None:
+        for row in self._win_rows:
+            self._wins_box.removeWidget(row)
+            row.deleteLater()
+        self._win_rows.clear()
+
+        count = len(windows_info)
+        self._wins_title.setText(f"FENÊTRES OUVERTES ({count})")
+        self._empty_lbl.setVisible(count == 0)
+        self._btn_close_all.setVisible(count > 0)
+
+        for info in windows_info[:6]:
+            wid = str(info.get("window_id") or "")
+            title = str(info.get("title") or wid)
+            row = QFrame(self)
+            row.setStyleSheet(
+                "QFrame { background: rgba(30, 41, 59, 145); border: 1px solid rgba(148, 163, 184, 55); border-radius: 7px; }"
+            )
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(8, 4, 6, 4)
+            rl.setSpacing(5)
+            lbl = QLabel(title[:30] + ("…" if len(title) > 30 else ""))
+            lbl.setStyleSheet("color: #F1F5F9; background: transparent; border: none; font-family: 'Segoe UI'; font-size: 9pt;")
+            rl.addWidget(lbl, 1)
+
+            b_foc = QPushButton("◎")
+            b_foc.setFixedSize(24, 22)
+            b_foc.setToolTip("Centrer / Mettre au premier plan")
+            b_foc.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b_foc.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_foc.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(56, 189, 248, 0.40)", color="#38BDF8"))
+            b_foc.clicked.connect(lambda _c=False, w=wid: self._on_focus_window(w))
+            rl.addWidget(b_foc)
+
+            b_cls = QPushButton("✕")
+            b_cls.setFixedSize(24, 22)
+            b_cls.setToolTip("Fermer cette fenêtre")
+            b_cls.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b_cls.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_cls.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(239, 68, 68, 0.50)", color="#FCA5A5"))
+            b_cls.clicked.connect(lambda _c=False, w=wid: self._on_close_window(w))
+            rl.addWidget(b_cls)
+
+            self._wins_box.addWidget(row)
+            self._win_rows.append(row)
+
+        self.adjustSize()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        if self._on_hidden:
+            self._on_hidden()
+
+    def dock_to_pill(self, pill: QWidget, monitor_spec: str | None) -> None:
+        self.adjustSize()
+        work, _dpr = _resolve_monitor_work_qt(monitor_spec)
+        dw = self.width()
+        dh = max(280, self.sizeHint().height())
+        self.resize(dw, dh)
+        px, py, pw, ph = pill.x(), pill.y(), pill.width(), pill.height()
+        x = max(work.left() + 10, min(work.right() - dw - 10, px + pw - dw))
+        if py + ph + 10 + dh <= work.bottom() - 8:
+            y = py + ph + 8
+        else:
+            y = max(work.top() + 10, py - dh - 8)
+        self.move(int(x), int(y))
+
+
 class HudPillWindow(ModularGlassWindow):
-    """Sleek draggable corner HUD pill (excluded from screen capture, never steals focus)."""
+    """Sleek draggable corner HUD pill with tactile feedback, drawer toggle, and compact orb collapse."""
 
     def __init__(
         self,
         *,
         bg_opacity: float = 0.78,
         on_event: Any,
-        on_arrange: Any,
+        on_toggle_drawer: Any,
         on_clear_all: Any,
+        on_moved: Any = None,
     ) -> None:
         super().__init__(bg_opacity=bg_opacity, acrylic=False, exclude_capture=True, border_color="#38BDF8", radius=22)
         self._on_event = on_event
-        self._on_arrange = on_arrange
+        self._on_toggle_drawer = on_toggle_drawer
         self._on_clear_all = on_clear_all
+        self._on_moved = on_moved
         self._state = "standby"
         self._status_text = STATE_COLORS["standby"][1]
+        self._flash_text: str | None = None
         self._audio_level = 0.0
         self._vision_active = False
+        self._window_count = 0
+        self._drawer_open = False
+        self._collapsed = False
         self._pulse = 0.0
+        self._press_global: QPoint | None = None
+        self._dragged = False
+
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.timeout.connect(self._clear_flash)
 
         self.setFixedHeight(48)
-        self.setMinimumWidth(420)
-        self.resize(440, 48)
+        self.setMinimumWidth(468)
+        self.resize(476, 48)
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(74, 6, 10, 6)
-        lay.setSpacing(6)
+        self._lay = QHBoxLayout(self)
+        self._lay.setContentsMargins(74, 6, 10, 6)
+        self._lay.setSpacing(6)
 
         self._lbl = QLabel(self._status_text)
-        self._lbl.setStyleSheet("color: #F8FAFC; background: transparent; font-family: 'Segoe UI Semibold'; font-size: 10.5pt;")
-        self._lbl.setMaximumWidth(210)
-        lay.addWidget(self._lbl, 1)
+        self._lbl.setStyleSheet("color: #F8FAFC; background: transparent; font-family: 'Segoe UI Semibold'; font-size: 10pt;")
+        self._lbl.setMaximumWidth(215)
+        self._lay.addWidget(self._lbl, 1)
 
-        self._btn_mic = self._mk_icon("🎙", "Réveiller / Mettre en veille Jarvis", lambda: self._on_event("toggle_live"))
-        self._btn_eye = self._mk_icon("👁", "Activer/Couper la vision en direct", lambda: self._on_event("toggle_vision"))
-        self._btn_arr = self._mk_icon("⊞", "Réorganiser les fenêtres modulaires", self._on_arrange)
-        self._btn_clr = self._mk_icon("✕", "Fermer toutes les fenêtres affichées", self._on_clear_all)
-        self._btn_cfg = self._mk_icon("⚙", "Paramètres Jarvis.exe", lambda: self._on_event("open_settings"))
-        for b in (self._btn_mic, self._btn_eye, self._btn_arr, self._btn_clr, self._btn_cfg):
-            lay.addWidget(b)
+        self._btn_mic = self._mk_icon("🎙", "Réveiller / Mettre en veille Jarvis", self._click_mic)
+        self._btn_eye = self._mk_icon("👁", "Activer / Couper la vision Éco", self._click_eye)
+        self._btn_hub = self._mk_icon("⊞", "Ouvrir le Hub Modulaire (Widgets & Dispositions)", self._click_hub)
+        self._btn_clr = self._mk_icon("−", "Réduire le Hub en orbe compact", self._click_clear_or_collapse)
+        self._btn_cfg = self._mk_icon("⚙", "Paramètres Jarvis.exe", self._click_cfg)
+        self._controls = (self._lbl, self._btn_mic, self._btn_eye, self._btn_hub, self._btn_clr, self._btn_cfg)
+        for b in (self._btn_mic, self._btn_eye, self._btn_hub, self._btn_clr, self._btn_cfg):
+            self._lay.addWidget(b)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._tick)
@@ -789,7 +1096,7 @@ class HudPillWindow(ModularGlassWindow):
 
     def _mk_icon(self, text: str, tip: str, slot: Any) -> QPushButton:
         b = QPushButton(text)
-        b.setFixedSize(28, 28)
+        b.setFixedSize(31, 30)
         b.setToolTip(tip)
         b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -797,11 +1104,97 @@ class HudPillWindow(ModularGlassWindow):
         b.clicked.connect(slot)
         return b
 
+    def flash_status(self, message: str, duration_ms: int = 2200) -> None:
+        self._flash_text = message[:48]
+        self._lbl.setText(self._flash_text)
+        self._lbl.setStyleSheet("color: #38BDF8; background: transparent; font-family: 'Segoe UI Semibold'; font-size: 9.8pt;")
+        self._flash_timer.start(duration_ms)
+
+    def _clear_flash(self) -> None:
+        self._flash_text = None
+        self._lbl.setText(self._status_text)
+        self._lbl.setStyleSheet("color: #F8FAFC; background: transparent; font-family: 'Segoe UI Semibold'; font-size: 10pt;")
+
+    def _click_mic(self) -> None:
+        self.flash_status("🎙 Bascule micro / veille...")
+        self._on_event("toggle_live")
+
+    def _click_eye(self) -> None:
+        # Optimistic immediate visual toggle so the user sees instant response!
+        self.set_vision_active(not self._vision_active)
+        self.flash_status("👁 Vision Éco : ACTIVÉE" if self._vision_active else "👁 Vision Éco : COUPÉE")
+        self._on_event("toggle_vision")
+
+    def _click_hub(self) -> None:
+        is_open = bool(self._on_toggle_drawer())
+        self.set_drawer_open(is_open)
+        self.flash_status("⊞ Hub Modulaire ouvert" if is_open else "⊞ Hub Modulaire fermé", 1400)
+
+    def _click_clear_or_collapse(self) -> None:
+        if self._window_count > 0:
+            n = self._window_count
+            self._on_clear_all()
+            self.flash_status(f"✕ {n} fenêtre(s) fermée(s)")
+        else:
+            self.set_collapsed(not self._collapsed)
+
+    def _click_cfg(self) -> None:
+        self.flash_status("⚙ Ouverture des paramètres...")
+        self._on_event("open_settings")
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = bool(collapsed)
+        for w in self._controls:
+            w.setVisible(not self._collapsed)
+        if self._collapsed:
+            self._lay.setContentsMargins(0, 0, 0, 0)
+            self.setMinimumWidth(50)
+            self.setFixedWidth(50)
+            self.setToolTip("Cliquer pour déployer le Hub Jarvis")
+        else:
+            self._lay.setContentsMargins(74, 6, 10, 6)
+            self.setMinimumWidth(468)
+            self.setMaximumWidth(560)
+            self.resize(476, 48)
+            self.setToolTip("")
+        if self._on_moved:
+            self._on_moved()
+        self.update()
+
+    def set_drawer_open(self, is_open: bool) -> None:
+        self._drawer_open = bool(is_open)
+        self._refresh_hub_btn()
+
+    def set_window_count(self, count: int) -> None:
+        self._window_count = max(0, int(count))
+        self._refresh_hub_btn()
+        if self._window_count > 0:
+            self._btn_clr.setText("✕")
+            self._btn_clr.setToolTip(f"Fermer les {self._window_count} fenêtre(s) affichée(s)")
+            self._btn_clr.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(239, 68, 68, 0.50)", color="#FCA5A5"))
+        else:
+            self._btn_clr.setText("−")
+            self._btn_clr.setToolTip("Réduire le Hub en orbe compact")
+            self._btn_clr.setStyleSheet(_toolbar_btn_style())
+
+    def _refresh_hub_btn(self) -> None:
+        if self._window_count > 0:
+            self._btn_hub.setText(f"⊞ {self._window_count}")
+            self._btn_hub.setFixedWidth(44)
+        else:
+            self._btn_hub.setText("⊞")
+            self._btn_hub.setFixedWidth(31)
+        if self._drawer_open:
+            self._btn_hub.setStyleSheet(_toolbar_btn_style(hover_bg="rgba(56, 189, 248, 0.45)", color="#38BDF8"))
+        else:
+            self._btn_hub.setStyleSheet(_toolbar_btn_style())
+
     def set_state(self, state: str, status: str | None = None) -> None:
         st = (state or "standby").strip().lower()
         self._state = st if st in STATE_COLORS else "standby"
         self._status_text = (status or STATE_COLORS[self._state][1])[:52]
-        self._lbl.setText(self._status_text)
+        if self._flash_text is None:
+            self._lbl.setText(self._status_text)
         mic_col = "#34D399" if self._state in ("listening", "always_live", "speaking") else "#CBD5E1"
         self._btn_mic.setStyleSheet(_toolbar_btn_style(color=mic_col))
         self.update()
@@ -827,7 +1220,7 @@ class HudPillWindow(ModularGlassWindow):
         col = QColor(col_hex)
         cy = self.height() / 2.0
 
-        ox = 22.0
+        ox = self.width() / 2.0 if self._collapsed else 22.0
         pr = 8.5 + 2.2 * math.sin(self._pulse)
         p.setPen(QPen(col, 1.8))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -836,18 +1229,46 @@ class HudPillWindow(ModularGlassWindow):
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(ox, cy), 5.5, 5.5)
 
-        wx0 = 40.0
-        for i in range(5):
-            phase = 0.55 + 0.45 * math.sin(self._pulse * 2.1 + i * 1.1)
-            bh = 3.0 + (11.0 * self._audio_level * phase if self._state != "standby" else 2.0 * phase)
-            p.drawRoundedRect(QRectF(wx0 + i * 5.5, cy - bh, 2.8, bh * 2.0), 1.4, 1.4)
+        if not self._collapsed:
+            wx0 = 40.0
+            for i in range(5):
+                phase = 0.55 + 0.45 * math.sin(self._pulse * 2.1 + i * 1.1)
+                bh = 3.0 + (11.0 * self._audio_level * phase if self._state != "standby" else 2.0 * phase)
+                p.drawRoundedRect(QRectF(wx0 + i * 5.5, cy - bh, 2.8, bh * 2.0), 1.4, 1.4)
 
     def mousePressEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._begin_drag(event.globalPosition().toPoint())
+            gp = event.globalPosition().toPoint()
+            self._press_global = gp
+            self._dragged = False
+            self._begin_drag(gp)
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            gp = event.globalPosition().toPoint()
+            if self._press_global is not None and (gp - self._press_global).manhattanLength() > 5:
+                self._dragged = True
+            self.move(gp - self._drag_offset)
+            if self._on_moved:
+                self._on_moved()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        was_dragged = self._dragged
+        self._press_global = None
+        self._dragged = False
+        if self._drag_offset is not None:
+            self._drag_offset = None
+            if self._collapsed and not was_dragged:
+                self.set_collapsed(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 # =============================================================================
@@ -944,11 +1365,23 @@ class ModularHudController:
         self._counter = 0
         self._layout_cycle_idx = 0
 
+        self.drawer = ModularHubDrawer(
+            on_quick_action=self._emit_ui_event,
+            on_arrange=self.arrange_windows,
+            on_open_telemetry=self.open_telemetry_widget,
+            on_open_memo=self.open_memo_widget,
+            on_focus_window=self.focus_window_by_id,
+            on_close_window=lambda wid: self.hide_display("card", wid),
+            on_close_all=lambda: self.hide_display("all"),
+            on_hidden=lambda: self.pill.set_drawer_open(False) if hasattr(self, "pill") else None,
+            bg_opacity=max(0.78, self.hud_opacity),
+        )
         self.pill = HudPillWindow(
             bg_opacity=self.hud_opacity,
             on_event=self._emit_ui_event,
-            on_arrange=self._cycle_workspace_layout,
+            on_toggle_drawer=self.toggle_drawer,
             on_clear_all=lambda: self.hide_display("all"),
+            on_moved=self._reposition_drawer_if_open,
         )
         self.annot = AnnotationWindow()
         self._place_pill()
@@ -956,6 +1389,92 @@ class ModularHudController:
 
     def _emit_ui_event(self, event_name: str) -> None:
         emit_json({"event": event_name})
+
+    def _reposition_drawer_if_open(self) -> None:
+        if self.drawer.isVisible():
+            self.drawer.dock_to_pill(self.pill, self.monitor)
+
+    def toggle_drawer(self, force_open: bool | None = None) -> bool:
+        want_open = (not self.drawer.isVisible()) if force_open is None else bool(force_open)
+        if want_open:
+            if self.pill._collapsed:
+                self.pill.set_collapsed(False)
+            self.drawer.refresh_windows(self.list_windows().get("windows") or [])
+            self.drawer._refresh_telemetry_ui()
+            self.drawer.dock_to_pill(self.pill, self.monitor)
+            self.drawer.show()
+            self.drawer.raise_()
+        else:
+            self.drawer.hide()
+        self.pill.set_drawer_open(want_open)
+        return want_open
+
+    def open_telemetry_widget(self, tele: dict[str, Any] | None = None) -> dict[str, Any]:
+        t = tele or self.drawer._telemetry
+        try:
+            cpu = int(round(psutil.cpu_percent(interval=None)))
+            ram_obj = psutil.virtual_memory()
+            ram_pct = int(round(ram_obj.percent))
+            ram_gb = f"{ram_obj.used / (1024**3):.1f} / {ram_obj.total / (1024**3):.0f} Go"
+            bat = psutil.sensors_battery()
+            bat_txt = f"{int(round(bat.percent))}% ({'Secteur' if bat.power_plugged else 'Batterie'})" if bat else "Secteur"
+        except Exception:
+            cpu, ram_pct, ram_gb, bat_txt = 0, 0, "N/A", "N/A"
+        toks = int(t.get("tokens_total") or 0)
+        vsent = int(t.get("vision_sent") or 0)
+        vsaved = int(t.get("vision_saved") or 0)
+        vmode = str(t.get("vision_mode") or "speech_gated")
+        topic = str(t.get("active_topic") or "Aucun sujet actif")
+        return self.open_or_update_window(
+            "card",
+            {
+                "window_id": "jarvis_telemetry_live",
+                "title": "📊 Télémétrie Live — Jarvis",
+                "subtitle": f"Sujet : {topic}",
+                "badge": "TEMPS RÉEL",
+                "layout": "bento",
+                "blocks": [
+                    {"title": "Système PC", "bullets": [f"CPU : {cpu}%", f"RAM : {ram_pct}% ({ram_gb})", f"Alimentation : {bat_txt}"]},
+                    {"title": "Budget IA & Vision Éco", "bullets": [f"Tokens session : {toks:,}", f"Mode Vision : {vmode}", f"Frames envoyées : {vsent}", f"Économie Vision : ~{vsaved:,} tok"]},
+                ],
+                "ttl_seconds": 60.0,
+            },
+        )
+
+    def open_memo_widget(self) -> dict[str, Any]:
+        return self.open_or_update_window(
+            "card",
+            {
+                "window_id": "jarvis_quick_memo",
+                "title": "📝 Pense-bête Modulaire",
+                "subtitle": datetime.now().strftime("%d/%m/%Y • %H:%M"),
+                "badge": "MÉMO",
+                "body": "Dites à Jarvis « ajoute une tâche ... » ou « note ça sur le pense-bête » pour remplir cette carte en direct !",
+                "bullets": [
+                    "Glissez la barre du haut pour placer où vous voulez",
+                    "Bouton ◫ pour ancrer à gauche, droite ou centre",
+                    "Bouton 📌 pour épingler sans fermeture auto",
+                ],
+                "pinned": True,
+                "ttl_seconds": 0,
+            },
+        )
+
+    def focus_window_by_id(self, wid: str) -> None:
+        w = self.windows.get(wid)
+        if w is not None:
+            w.show()
+            w.raise_()
+            work, _dpr = _resolve_monitor_work_qt(self.monitor)
+            cx = work.left() + max(12, (work.width() - w.width()) // 2)
+            cy = work.top() + max(self.pill.height() + 24, (work.height() - w.height()) // 3)
+            w.move(cx, cy)
+
+    def _sync_window_indicators(self) -> None:
+        self.pill.set_window_count(len(self.windows))
+        if self.drawer.isVisible():
+            self.drawer.refresh_windows(self.list_windows().get("windows") or [])
+            self.drawer.dock_to_pill(self.pill, self.monitor)
 
     def _place_pill(self) -> None:
         work, _dpr = _resolve_monitor_work_qt(self.monitor)
@@ -997,6 +1516,7 @@ class ModularHudController:
         self.windows.pop(wid, None)
         if wid in self._window_order:
             self._window_order.remove(wid)
+        self._sync_window_indicators()
 
     def _resolve_target_window(self, wid: str | None) -> ModularCardWindow | None:
         if wid and wid in self.windows:
@@ -1060,6 +1580,7 @@ class ModularHudController:
         card.show()
         self.windows[wid] = card
         self._window_order.append(wid)
+        self._sync_window_indicators()
 
         # Context-aware auto-tiling when 2+ modular windows are open (DuoZone / Bento workspace!)
         ws_layout = str(p.get("workspace_layout") or "").strip().lower()
@@ -1301,6 +1822,7 @@ class ModularHudController:
                 for sp in self._pool:
                     sp.deleteLater()
                 self._pool.clear()
+                self.drawer.close()
                 self.pill.close()
                 QApplication.quit()
                 return
@@ -1310,6 +1832,12 @@ class ModularHudController:
                 self.pill.set_audio_level(float(payload.get("level") or 0.0))
             elif cmd == "set_vision_active":
                 self.pill.set_vision_active(bool(payload.get("active", False)))
+            elif cmd == "set_telemetry":
+                self.drawer.update_telemetry(payload)
+            elif cmd == "toggle_drawer":
+                want = payload.get("open")
+                is_open = self.toggle_drawer(bool(want) if want is not None else None)
+                res = {"ok": True, "verified": True, "drawer_open": is_open}
             elif cmd == "show_card":
                 res = self.open_or_update_window("card", payload)
             elif cmd == "show_quiz":

@@ -553,6 +553,13 @@ def test_hud_and_instant_canvas() -> None:
         an_res = hud.show_annotation(kind="box", x=120, y=120, width=180, height=90, label="Zone", ttl_seconds=2.0)
         assert an_res["ok"] and an_res["verified"]
 
+        # Real-time Modular Hub Drawer (v7.0): open, sync live telemetry, close
+        hud.set_telemetry(tokens_total=4200, vision_sent=2, vision_saved=1850, vision_mode="speech_gated", active_topic="Électrostatique")
+        dr_open = hud.toggle_drawer(open=True)
+        assert dr_open["ok"] and dr_open["drawer_open"] is True, f"toggle_drawer(True) failed: {dr_open}"
+        dr_close = hud.toggle_drawer(open=False)
+        assert dr_close["ok"] and dr_close["drawer_open"] is False, f"toggle_drawer(False) failed: {dr_close}"
+
         mv_res = hud.reconfigure(monitor="primary", corner="top_right", opacity=0.80)
         assert mv_res["ok"] and mv_res["verified"]
 

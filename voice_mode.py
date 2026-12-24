@@ -167,7 +167,9 @@ class JarvisLiveAssistant:
             acrylic=hud_acrylic,
             on_toggle_live=self._hud_toggle_live,
             on_toggle_vision=self._hud_toggle_vision,
+            on_quick_action=self._hud_quick_action,
         )
+        self._active_session: Any = None
         self.desktop.hud = self.hud
         self.watchdog = ButlerWatchdog(bridge=self.desktop, enable_chimes=self.enable_chimes)
         self._vision_gate = SmartVisionGate(prefer_window_roi=True)
@@ -294,6 +296,44 @@ class JarvisLiveAssistant:
         self.enable_screen = not self.enable_screen
         self.hud.set_vision_active(self.enable_screen)
         print(f"[Vision] Analyse écran en direct : {'ACTIVÉE' if self.enable_screen else 'COUPÉE'}", flush=True)
+
+    def _hud_quick_action(self, action_name: str) -> None:
+        """Handle real-time 1-click actions from the Modular Hub Drawer (AG-UI bidirectional events!)."""
+        print(f"[Hub] Action rapide : {action_name}", flush=True)
+        if action_name == "quick_briefing":
+            self.desktop.execute_tool("butler_action", {"action": "briefing", "show_hud": True})
+            return
+        if action_name == "quick_pomodoro":
+            self.desktop.execute_tool("butler_action", {"action": "pomodoro_start", "work_minutes": 25, "break_minutes": 5, "show_hud": True})
+            return
+
+        # Voice/LLM quick triggers -> wake if needed, or push directly into active Gemini Live session!
+        prompts = {
+            "quick_quiz": "Lance immédiatement une nouvelle question de quiz interactive (hud_display action='quiz' avec 4 choix) sur le sujet actif ou ce qui est à l'écran, SANS donner la réponse.",
+            "quick_analyze": "Analyse rapidement ce qui est affiché sur mon écran actif (verify_screen_visual ou deep_think_and_research) et affiche un résumé clair sur le HUD.",
+        }
+        prompt = prompts.get(action_name)
+        if not prompt:
+            return
+        with self._mode_lock:
+            live = self._in_live_mode
+            loop = self._async_loop
+            sess = self._active_session
+        if live and loop is not None and sess is not None:
+            async def _push() -> None:
+                try:
+                    await sess.send_client_content(
+                        turns=types.Content(role="user", parts=[types.Part(text=prompt)]),
+                        turn_complete=True,
+                    )
+                except Exception:
+                    pass
+            try:
+                asyncio.run_coroutine_threadsafe(_push(), loop)
+            except Exception:
+                pass
+        else:
+            self._wake_event.set()
 
     def _trigger_emergency_stop(self) -> None:
         with self._mode_lock:
@@ -497,6 +537,7 @@ class JarvisLiveAssistant:
             "VÉRIFICATION VISUELLE OBLIGATOIRE : si l'utilisateur doute ou contredit ('tu l'as pas affiché', 'tu y es pas', 'tu hallucines', 't'es sûr ?'), "
             "ne réponds JAMAIS 'oui/si' de mémoire ni sur le seul OCR : appelle D'ABORD verify_screen_visual(expectation=...).\n"
             "AFFICHAGE MODULAIRE ADAPTATIF (A2UI Bento + Split + KaTeX + Mermaid + Images Web) & MAJORDOME : "
+            "TON HUB FLOTTANT : 🎙=micro/veille, 👁=vision éco on/off, ⊞=tiroir Hub Modulaire (widgets rapides Quiz/Briefing/Pomodoro/Télémétrie + 6 dispositions spatiales + liste des fenêtres), ✕/−=fermer cartes ou réduire en mini-orbe, ⚙=paramètres Jarvis.exe. "
             "adapte la mise en page au contexte : action='quiz' pour QCM, layout='split' ou 'bento' (blocks=[...]) pour combiner formules LaTeX + explication + image_query ou schéma Mermaid côte à côte, "
             "et action='arrange' (workspace_layout='study_split'|'side_by_side'|'grid_2x2'|'dock_right'|'focus_center') pour organiser plusieurs fenêtres modulaires sans chevauchement ; "
             "si l'utilisateur demande 'écris plus grand/plus petit', 'plus transparent', 'flou/acrylic' ou de déplacer/fermer une fenêtre, appelle hud_display(action='style'/'move'/'hide', font_delta='bigger'|'smaller', font_scale=..., opacity=..., acrylic=...) ; "
@@ -633,6 +674,8 @@ class JarvisLiveAssistant:
                     async with self.client.aio.live.connect(
                         model=self.model_name, config=config
                     ) as session:
+                        with self._mode_lock:
+                            self._active_session = session
                         session_done = asyncio.Event()
                         tasks = [
                             asyncio.create_task(self._task_send_audio(session, live_queue)),
@@ -668,6 +711,7 @@ class JarvisLiveAssistant:
                 self._in_live_mode = False
                 self._live_audio_queue = None
                 self._async_loop = None
+                self._active_session = None
                 self._speech_vision_event = None
             vs = self._vision_gate.get_savings_summary()
             if vs["frames_checked"] > 0:
@@ -902,6 +946,14 @@ class JarvisLiveAssistant:
                     r_tok = getattr(usage, "response_token_count", None)
                     if tot:
                         print(f"\n[Tokens] total={tot} (in={p_tok}, out={r_tok})", flush=True)
+                        vs = self._vision_gate.get_savings_summary()
+                        self.hud.set_telemetry(
+                            tokens_total=int(tot),
+                            vision_sent=vs["frames_sent"],
+                            vision_saved=vs["est_vision_tokens_saved"],
+                            vision_mode=self.vision_mode,
+                            active_topic=self._dialogue_state.active_topic,
+                        )
                     if isinstance(p_tok, int) and p_tok > 0:
                         # Detect server sliding-window eviction drop (>= 7k tokens dropped) -> re-anchor working memory!
                         if prev_prompt_tokens > 0 and (prev_prompt_tokens - p_tok) >= 7_000:
