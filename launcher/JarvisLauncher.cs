@@ -220,6 +220,7 @@ namespace JarvisLauncher
         [DataMember(Name = "enable_chimes", EmitDefaultValue = true)] public bool EnableChimes;
         [DataMember(Name = "enable_pc_control", EmitDefaultValue = true)] public bool EnablePcControl;
         [DataMember(Name = "enable_screen_vision", EmitDefaultValue = true)] public bool EnableScreenVision;
+        [DataMember(Name = "vision_mode", EmitDefaultValue = true)] public string VisionMode;
         [DataMember(Name = "screen_fps", EmitDefaultValue = true)] public double ScreenFps;
         [DataMember(Name = "enable_overlay", EmitDefaultValue = true)] public bool EnableOverlay;
         [DataMember(Name = "hud_enabled", EmitDefaultValue = true)] public bool HudEnabled;
@@ -268,6 +269,7 @@ namespace JarvisLauncher
             EnableChimes = true;
             EnablePcControl = true;
             EnableScreenVision = true;
+            VisionMode = "speech_gated";
             ScreenFps = 0.5;
             EnableOverlay = true;
             HudEnabled = true;
@@ -296,6 +298,8 @@ namespace JarvisLauncher
             if (PostStandbyCooldown > 15.0) PostStandbyCooldown = 15.0;
             if (ScreenFps < 0.2) ScreenFps = 0.2;
             if (ScreenFps > 2.0) ScreenFps = 2.0;
+            if (VisionMode != "speech_gated" && VisionMode != "on_demand" && VisionMode != "live_eco")
+                VisionMode = "speech_gated";
             if (StartupDelaySeconds < 0) StartupDelaySeconds = 0;
             if (StartupDelaySeconds > 30) StartupDelaySeconds = 30;
             if (string.IsNullOrWhiteSpace(WakeWord)) WakeWord = "hey_jarvis";
@@ -1152,6 +1156,7 @@ namespace JarvisLauncher
         private ModernToggleSwitch _swOverlay;
         private ModernToggleSwitch _swConfirmDestructive;
         private ModernToggleSwitch _swScreenVision;
+        private DarkComboBox _cbVisionMode;
         private ModernSlider _slScreenFps;
         private ModernToggleSwitch _swHudEnabled;
         private DarkComboBox _cbHudMonitor;
@@ -1614,24 +1619,37 @@ namespace JarvisLauncher
             _swConfirmDestructive.CheckedChanged += (s, e) => { MarkDirty(); };
             c1.Controls.Add(_swConfirmDestructive);
 
-            Panel c2 = CreateCard(page, "Vision Écran en Direct & Économie Tokens", 204, 128);
-            AddRowLabel(c2, "Analyse écran en direct (multi-écrans éco)", "Suit automatiquement ton écran actif (~150-300 tok/min)", 42);
+            Panel c2 = CreateCard(page, "Vision Écran Ultra-Éco & Économie Tokens", 204, 174);
+            AddRowLabel(c2, "Analyse écran intelligente (ROI + dHash64)", "0 token vidéo en silence, image nette à la parole (-90%)", 42);
             _swScreenVision = new ModernToggleSwitch();
             _swScreenVision.Location = new Point(482, 48);
             _swScreenVision.CheckedChanged += (s, e) =>
             {
-                if (_slScreenFps != null) _slScreenFps.Enabled = _swScreenVision.Checked;
+                bool en = _swScreenVision.Checked;
+                if (_cbVisionMode != null) _cbVisionMode.Enabled = en;
+                if (_slScreenFps != null) _slScreenFps.Enabled = en && (_cbVisionMode == null || _cbVisionMode.SelectedIndex == 2);
                 MarkDirty();
             };
             c2.Controls.Add(_swScreenVision);
 
-            AddRowLabel(c2, "Fréquence de vérification écran (FPS)", "0.5 FPS = vérifie toutes les 2 secondes", 88);
+            AddRowLabel(c2, "Stratégie d'économie de tokens vidéo", "Parole (recommandé), À la demande (0 continu), ou Continu", 88);
+            _cbVisionMode = new DarkComboBox();
+            _cbVisionMode.Bounds = new Rectangle(306, 92, 220, 28);
+            _cbVisionMode.Items.AddRange(new object[] { "Parole uniquement (Ultra-Éco)", "À la demande (0 token continu)", "Continu Éco (dHash64)" });
+            _cbVisionMode.SelectedIndexChanged += (s, e) =>
+            {
+                if (_slScreenFps != null) _slScreenFps.Enabled = _swScreenVision.Checked && _cbVisionMode.SelectedIndex == 2;
+                MarkDirty();
+            };
+            c2.Controls.Add(_cbVisionMode);
+
+            AddRowLabel(c2, "Fréquence en mode Continu Éco (FPS)", "Ignoré en mode Parole / À la demande (0 FPS en silence)", 132);
             _slScreenFps = new ModernSlider(0.2, 2.0, 0.1, 0.5, "{0:0.0} fps");
-            _slScreenFps.Location = new Point(256, 90);
+            _slScreenFps.Location = new Point(256, 134);
             _slScreenFps.ValueChanged += (s, e) => { MarkDirty(); };
             c2.Controls.Add(_slScreenFps);
 
-            Panel cHud = CreateCard(page, "HUD Modulaire Jarvis (Fenêtres Translucides & LaTeX)", 346, 344);
+            Panel cHud = CreateCard(page, "HUD Modulaire Jarvis (Fenêtres Translucides & LaTeX)", 392, 344);
             AddRowLabel(cHud, "Afficher le HUD modulaire permanent", "Fenêtres déplaçables, LaTeX vectoriel & bouton Paint", 42);
             _swHudEnabled = new ModernToggleSwitch();
             _swHudEnabled.Location = new Point(482, 48);
@@ -1686,7 +1704,7 @@ namespace JarvisLauncher
             _swHudAcrylic.CheckedChanged += (s, e) => { MarkDirty(); };
             cHud.Controls.Add(_swHudAcrylic);
 
-            Panel c3 = CreateCard(page, "Clés API Web (Perplexity & Firecrawl — optionnelles)", 704, 126);
+            Panel c3 = CreateCard(page, "Clés API Web (Perplexity & Firecrawl — optionnelles)", 750, 126);
             AddRowLabel(c3, "Perplexity API Key (Sonar)", "Repli auto sur DuckDuckGo + Swarm gratuit si vide", 40);
             _tbPerplexityKey = new TextBox();
             _tbPerplexityKey.Bounds = new Rectangle(256, 44, 270, 26);
@@ -1710,7 +1728,7 @@ namespace JarvisLauncher
             c3.Controls.Add(_tbFirecrawlKey);
 
             Panel spacer = new Panel();
-            spacer.Bounds = new Rectangle(0, 842, 10, 16);
+            spacer.Bounds = new Rectangle(0, 888, 10, 16);
             spacer.BackColor = Color.Transparent;
             page.Controls.Add(spacer);
 
@@ -1829,8 +1847,10 @@ namespace JarvisLauncher
             _swOverlay.Checked = _cfg.EnableOverlay;
             _swConfirmDestructive.Checked = _cfg.ConfirmDestructive;
             _swScreenVision.Checked = _cfg.EnableScreenVision;
+            _cbVisionMode.SelectedIndex = _cfg.VisionMode == "on_demand" ? 1 : (_cfg.VisionMode == "live_eco" ? 2 : 0);
+            _cbVisionMode.Enabled = _cfg.EnableScreenVision;
             _slScreenFps.Value = _cfg.ScreenFps;
-            _slScreenFps.Enabled = _cfg.EnableScreenVision;
+            _slScreenFps.Enabled = _cfg.EnableScreenVision && _cfg.VisionMode == "live_eco";
             _swHudEnabled.Checked = _cfg.HudEnabled;
             SelectComboItem(_cbHudMonitor, _cfg.HudMonitor);
             SelectComboItem(_cbHudCorner, _cfg.HudCorner);
@@ -1891,6 +1911,7 @@ namespace JarvisLauncher
             _cfg.EnableOverlay = _swOverlay.Checked;
             _cfg.ConfirmDestructive = _swConfirmDestructive.Checked;
             _cfg.EnableScreenVision = _swScreenVision.Checked;
+            _cfg.VisionMode = _cbVisionMode.SelectedIndex == 1 ? "on_demand" : (_cbVisionMode.SelectedIndex == 2 ? "live_eco" : "speech_gated");
             _cfg.ScreenFps = Math.Round(_slScreenFps.Value, 1);
             _cfg.HudEnabled = _swHudEnabled.Checked;
             _cfg.HudMonitor = _cbHudMonitor.SelectedItem != null ? _cbHudMonitor.SelectedItem.ToString() : "primary";

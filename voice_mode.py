@@ -38,6 +38,7 @@ from config_manager import load_config
 from jarvis_hud import JarvisHUD
 from tools.butler import ButlerWatchdog, get_butler_prompt_pulse
 from tools.guardrails import TurnActionGuard
+from tools.screen_awareness import SmartVisionGate
 from updive_bridge import UpDiveDesktopBridge
 
 try:
@@ -108,6 +109,7 @@ class JarvisLiveAssistant:
         speaker_index: int | None = None,
         always_live: bool = False,
         enable_screen: bool = True,
+        vision_mode: str = "speech_gated",
         screen_fps: float = 0.5,
         enable_overlay: bool = True,
         enable_echo_gate: bool = True,
@@ -137,6 +139,7 @@ class JarvisLiveAssistant:
         self.speaker_index = speaker_index
         self.always_live = always_live
         self.enable_screen = enable_screen
+        self.vision_mode = vision_mode if vision_mode in ("speech_gated", "on_demand", "live_eco") else "speech_gated"
         self.screen_fps = max(0.2, min(2.0, float(screen_fps)))
         self.enable_echo_gate = enable_echo_gate
         self.enable_chimes = enable_chimes
@@ -166,6 +169,7 @@ class JarvisLiveAssistant:
         )
         self.desktop.hud = self.hud
         self.watchdog = ButlerWatchdog(bridge=self.desktop, enable_chimes=self.enable_chimes)
+        self._vision_gate = SmartVisionGate(prefer_window_roi=True)
 
         # Thread-safe audio & mode state (tight standby queue = ~0.96s max so zero stale lag)
         self._mode_lock = threading.Lock()
@@ -173,6 +177,7 @@ class JarvisLiveAssistant:
         self._standby_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=12)
         self._live_audio_queue: asyncio.Queue[bytes] | None = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
+        self._speech_vision_event: asyncio.Event | None = None
 
         # Thread-safe speaker output buffer + monotonic echo/standby mute timer
         self._audio_lock = threading.Lock()
@@ -355,8 +360,16 @@ class JarvisLiveAssistant:
                 # skip endless dead-silence PCM during idle or long blocking tool calls (-50% to -70% audio tokens!).
                 speech_floor = max(float(self.min_speech_rms), 90.0)
                 if mic_rms >= speech_floor:
+                    speech_burst_started = (now - last_voice) >= 1.6
                     with self._audio_lock:
                         self._last_voice_sent_at = now
+                    if speech_burst_started and self.enable_screen and self.vision_mode == "speech_gated":
+                        ev = self._speech_vision_event
+                        if ev is not None:
+                            try:
+                                loop.call_soon_threadsafe(ev.set)
+                            except Exception:
+                                pass
                     pcm_bytes = mono.tobytes()
                 elif not tool_busy and (now - last_voice) <= 0.80:
                     pcm_bytes = mono.tobytes()
@@ -434,6 +447,8 @@ class JarvisLiveAssistant:
         mem_line = f"\nMÉMOIRE UTILISATEUR : {mem_summary}" if mem_summary else ""
         butler_pulse = get_butler_prompt_pulse()
         butler_line = f"\nMAJORDOME : {butler_pulse}" if butler_pulse else ""
+        active_ctx = self._vision_gate.get_compact_context_line()
+        active_ctx_line = f"\nCONTEXTE ÉCRAN (0 token vidéo) : {active_ctx}" if active_ctx else ""
         engine_label = "UpDive" if self.desktop.using_updive else "Windows"
         standby_rule = (
             "- Mode Always-Live permanent."
@@ -451,14 +466,20 @@ class JarvisLiveAssistant:
                 "Contrôle PC désactivé.\n"
                 f"{standby_rule}{mem_line}{butler_line}"
             )
-        vision_note = (
-            f"Écrans: {mon_desc} (analyse en direct de l'écran actif en mode éco active)."
-            if self.enable_screen
-            else (
-                f"Écrans: {mon_desc} (flux vidéo coupé : utilise inspect_screen(mode='ocr') pour lire l'écran en 0 token vidéo, "
-                "ou verify_screen_visual / deep_think_and_research(include_screen=True) pour voir l'écran actif)."
+        if not self.enable_screen or self.vision_mode == "on_demand":
+            vision_note = (
+                f"Écrans: {mon_desc} (mode 0 token vidéo continu : utilise inspect_screen(mode='ocr'/'controls') pour lire l'écran en 0 token vidéo, "
+                "ou verify_screen_visual / deep_think_and_research(include_screen=True) pour une capture HD à la demande)."
             )
-        )
+        elif self.vision_mode == "speech_gated":
+            vision_note = (
+                f"Écrans: {mon_desc} (vision ultra-éco déclenchée à la parole + ROI fenêtre active + dHash : 1 image nette est envoyée dès que tu parles si l'écran a changé ; "
+                "privilégie inspect_screen(mode='ocr'/'controls') pour lire du texte précis en 0 token vidéo)."
+            )
+        else:
+            vision_note = (
+                f"Écrans: {mon_desc} (analyse en direct éco par dHash perceptuel sur l'écran actif)."
+            )
         return (
             f"Tu es Jarvis, majordome et assistant vocal Windows calme, posé, concis et 100% honnête ({engine_label}). {vision_note}\n"
             "STYLE : ton posé, sobre, 1 phrase courte (12-18 mots max) sauf demande détaillée.\n"
@@ -475,19 +496,23 @@ class JarvisLiveAssistant:
             "EFFICACITÉ : ouvre directement en 1 coup via file_action(action='open', query_or_path=..., page=N) ; "
             "memory_action(action='save') pour 'souviens-toi'/'note que' ; window_action(..., monitor='left'/'right'/'top'/'primary') sur multi-écran.\n"
             f"{confirm_rule}\n"
-            f"{standby_rule}{mem_line}{butler_line}"
+            f"{standby_rule}{mem_line}{butler_line}{active_ctx_line}"
         )
 
     async def _send_fresh_screen_frame(self, session: Any) -> None:
-        if not self.enable_screen:
+        if not self.enable_screen or self.vision_mode == "on_demand":
             return
         try:
             jpeg_bytes, _meta = await asyncio.to_thread(
-                self.desktop.capture_screen_jpeg, "active", 768, 55
+                self._vision_gate.capture_if_changed,
+                trigger="post_action",
+                max_width=768,
+                quality=55,
             )
-            await session.send_realtime_input(
-                video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
-            )
+            if jpeg_bytes is not None:
+                await session.send_realtime_input(
+                    video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+                )
         except Exception as exc:
             print(f"[Screen] Capture post-action échouée: {exc}", flush=True)
 
@@ -510,6 +535,8 @@ class JarvisLiveAssistant:
 
         loop = asyncio.get_running_loop()
         live_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=120)
+        self._vision_gate.reset_session()
+        self._speech_vision_event = asyncio.Event()
 
         # Flip to live mode IMMEDIATELY so words spoken right after "Hey Jarvis" are buffered during connect!
         with self._mode_lock:
@@ -563,10 +590,10 @@ class JarvisLiveAssistant:
                             silence_duration_ms=350,
                         )
                     ),
-                    # Aggressive sliding window compression (keeps multi-turn sessions well below 65k Free Tier TPM!)
+                    # Tight sliding window compression (prevents 26k->55k token snowball across turns!)
                     "context_window_compression": types.ContextWindowCompressionConfig(
-                        trigger_tokens=12_000,
-                        sliding_window=types.SlidingWindow(target_tokens=5_500),
+                        trigger_tokens=8_000,
+                        sliding_window=types.SlidingWindow(target_tokens=4_000),
                     ),
                     "session_resumption": types.SessionResumptionConfig(
                         handle=self._resumption_handle
@@ -631,6 +658,14 @@ class JarvisLiveAssistant:
                 self._in_live_mode = False
                 self._live_audio_queue = None
                 self._async_loop = None
+                self._speech_vision_event = None
+            vs = self._vision_gate.get_savings_summary()
+            if vs["frames_checked"] > 0:
+                print(
+                    f"[Vision Eco ({self.vision_mode})] envoyées={vs['frames_sent']}, ignorées={vs['frames_skipped']} "
+                    f"(~{vs['est_vision_tokens_used']} tok vidéo utilisés, ~{vs['est_vision_tokens_saved']} tok économisés)",
+                    flush=True,
+                )
             self._flush_speaker()
             # 2. Clear session resumption handle on intentional standby so next wake starts fresh!
             if self._standby_requested.is_set():
@@ -660,43 +695,53 @@ class JarvisLiveAssistant:
             )
 
     async def _task_send_screen(self, session: Any, session_done: asyncio.Event) -> None:
-        """Single-grab multi-monitor active-screen eco streaming (~150-300 tok/min, pauses during tool calls)."""
-        interval = 1.0 / self.screen_fps
+        """Ultra-eco hybrid screen awareness: speech-gated dHash64 + Smart ROI (-90% tokens) or dHash live_eco."""
         consecutive_errors = 0
-        last_thumb = None
-        last_box: dict[str, int] | None = None
-        last_sent_at = 0.0
+        initial_sent = False
         while not self._shutdown_event.is_set() and not self._standby_requested.is_set():
-            if not self.enable_screen:
-                last_thumb = None
-                last_box = None
-                await asyncio.sleep(0.5)
+            if not self.enable_screen or self.vision_mode == "on_demand":
+                await asyncio.sleep(0.6)
                 continue
+
+            if self.vision_mode == "speech_gated":
+                if not initial_sent:
+                    trigger = "wake"
+                    initial_sent = True
+                else:
+                    ev = self._speech_vision_event
+                    if ev is None:
+                        await asyncio.sleep(0.5)
+                        continue
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=2.0)
+                        ev.clear()
+                        trigger = "speech"
+                    except asyncio.TimeoutError:
+                        # Pure 0-token local window tracker while silent
+                        await asyncio.to_thread(self._vision_gate.record_local_activity)
+                        continue
+            else:
+                trigger = "wake" if not initial_sent else "live_poll"
+                initial_sent = True
+
             with self._audio_lock:
                 tool_busy = self._tool_running
-            if tool_busy:
-                await asyncio.sleep(0.35)
+                is_spk = self._is_speaking
+            if tool_busy or (self.vision_mode == "live_eco" and is_spk):
+                await asyncio.sleep(0.4)
                 continue
+
             try:
-                now = time.monotonic()
-                heartbeat_due = (not self.smart_screen_tokens) or (last_thumb is None) or ((now - last_sent_at) >= 45.0)
-                jpeg_bytes, cur_thumb, cur_box, _delta = await asyncio.to_thread(
-                    self.desktop.capture_screen_delta_jpeg,
-                    last_thumb,
-                    last_box,
-                    monitor="active",
+                jpeg_bytes, _meta = await asyncio.to_thread(
+                    self._vision_gate.capture_if_changed,
+                    trigger=trigger,
                     max_width=768,
                     quality=50,
-                    min_delta_pct=1.8,
-                    force=heartbeat_due,
                 )
                 if jpeg_bytes is not None:
                     await session.send_realtime_input(
                         video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
                     )
-                    last_thumb = cur_thumb
-                    last_box = cur_box
-                    last_sent_at = now
                 consecutive_errors = 0
             except asyncio.CancelledError:
                 raise
@@ -706,7 +751,9 @@ class JarvisLiveAssistant:
                     print(f"[Screen] Envoi vidéo échoué ({exc}), rotation de session...", flush=True)
                     session_done.set()
                     return
-            await asyncio.sleep(interval)
+
+            if self.vision_mode == "live_eco":
+                await asyncio.sleep(max(2.0, 1.0 / self.screen_fps))
 
     async def _task_receive(self, session: Any, session_done: asyncio.Event) -> None:
         tool_lock = asyncio.Lock()
@@ -1021,7 +1068,7 @@ class JarvisLiveAssistant:
         engine_status = "UpDive connecté" if self.desktop.using_updive else "Moteur Windows intégré"
         print(
             f"[Init] {engine_status} | Modèle: {self.model_name} | Voix: {self.voice} | "
-            f"Vision: {self.enable_screen} ({self.screen_fps} FPS) | HUD: {self.hud_enabled} ({self.hud.monitor}/{self.hud.corner}) | Echo-gate: {self.enable_echo_gate}",
+            f"Vision: {self.enable_screen} ({self.vision_mode}) | HUD: {self.hud_enabled} ({self.hud.monitor}/{self.hud.corner}) | Echo-gate: {self.enable_echo_gate}",
             flush=True,
         )
         if self.hud_enabled:
@@ -1106,7 +1153,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wake-mode", action="store_true", help="Force wake-word standby mode (overrides config default_mode)")
     parser.add_argument("--start-active", action="store_true", help="Start directly in Live mode, return to standby on exit")
     parser.add_argument("--no-screen", action="store_true", help="Disable live screen vision frames")
-    parser.add_argument("--fps", type=float, default=None, help="Screen capture FPS (default: 0.5)")
+    parser.add_argument("--vision-mode", choices=["speech_gated", "on_demand", "live_eco"], default=None, help="Eco vision mode (default: speech_gated)")
+    parser.add_argument("--fps", type=float, default=None, help="Screen capture FPS (for live_eco mode)")
     parser.add_argument("--no-overlay", action="store_true", help="Disable UpDive visual overlay IPC")
     parser.add_argument("--no-hud", action="store_true", help="Disable persistent corner HUD overlay")
     parser.add_argument("--hud-monitor", default=None, help="HUD monitor: primary, left, right, top, bottom, or 1..3")
@@ -1151,6 +1199,7 @@ def main() -> None:
         speaker_index=args.speaker_index if args.speaker_index is not None else cfg["speaker_index"],
         always_live=always_live,
         enable_screen=(not args.no_screen) and bool(cfg["enable_screen_vision"]),
+        vision_mode=args.vision_mode if args.vision_mode is not None else str(cfg.get("vision_mode", "speech_gated")),
         screen_fps=args.fps if args.fps is not None else cfg["screen_fps"],
         enable_overlay=(not args.no_overlay) and bool(cfg["enable_overlay"]),
         enable_echo_gate=(not args.no_echo_gate) and bool(cfg["enable_echo_gate"]),

@@ -41,6 +41,7 @@ from tools.memory_store import close_connection, delete_memory, memory_action, r
 from tools.productivity import archive_action, clipboard_action, timer_alarm
 from tools.reasoning import FAST_MODELS, THINKING_MODELS, deep_think_and_research, get_workspace_context, verify_screen_visual
 from tools.registry import _compact_result
+from tools.screen_awareness import SmartVisionGate, compute_dhash64, hamming_distance64
 from tools.screen_ocr import find_screen_text, is_ocr_available
 from tools.system_control import audio_control, brightness_control, media_control, system_status, theme_control
 from tools.ui_control import _REF_CACHE, CachedRef, list_ui_controls
@@ -563,13 +564,35 @@ def test_butler_and_active_vision() -> None:
         finally:
             close_connection()
 
-    # 2. Single-grab active-monitor eco vision delta check
+    # 2. Single-grab active-monitor eco vision + SmartVisionGate (dHash64 + Smart ROI + Speech-Gated dedup!)
     bridge = UpDiveDesktopBridge(enable_overlay=False)
     jpg1, th1, box1, d1 = bridge.capture_screen_delta_jpeg(None, None, monitor="active", max_width=768, quality=50, force=True)
     assert jpg1 is not None and len(jpg1) > 1000 and th1 is not None and box1 is not None
     jpg2, th2, box2, d2 = bridge.capture_screen_delta_jpeg(th1, box1, monitor="active", max_width=768, quality=50, min_delta_pct=99.0, force=False)
     assert jpg2 is None and box2 == box1, f"Expected eco filter to skip unchanged frame (delta={d2})"
-    print(f"[PASS] Butler (tasks/reminders/scenes/Pomodoro/briefing) + Multi-Monitor Active Eco Vision ({len(jpg1)//1024}KB, box={box1['width']}x{box1['height']}) verified.")
+
+    # Verify 64-bit perceptual dHash & SmartVisionGate deduplication
+    a = np.zeros((32, 32, 4), dtype=np.uint8)
+    b = np.zeros((32, 32, 4), dtype=np.uint8)
+    for x in range(32):
+        a[:, x, :3] = x * 8
+        b[:, x, :3] = (31 - x) * 8
+    ha = compute_dhash64(a.tobytes(), 32, 32)
+    hb = compute_dhash64(b.tobytes(), 32, 32)
+    assert hamming_distance64(ha, ha) == 0 and hamming_distance64(ha, hb) >= 32, "dHash64 failed!"
+
+    gate = SmartVisionGate(prefer_window_roi=True)
+    ctx_line = gate.get_compact_context_line()
+    f1, m1 = gate.capture_if_changed(trigger="wake")
+    assert f1 is not None and len(f1) > 1000 and not m1["skipped"]
+    f2, m2 = gate.capture_if_changed(trigger="speech")  # immediate duplicate -> skipped via cooldown/dHash!
+    assert f2 is None and m2["skipped"] is True
+    stats = gate.get_savings_summary()
+    assert stats["frames_sent"] == 1 and stats["frames_skipped"] == 1 and stats["est_vision_tokens_saved"] >= 70
+    print(
+        f"[PASS] Butler + Ultra-Eco SmartVisionGate (dHash64 + ROI={m1['roi']}, {len(f1)//1024}KB, "
+        f"saved={stats['est_vision_tokens_saved']}tok, ctx='{ctx_line[:36]}') verified."
+    )
 
 
 def test_desktop_exe_and_startup() -> None:

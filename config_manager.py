@@ -33,6 +33,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_chimes": True,
     "enable_pc_control": True,
     "enable_screen_vision": True,
+    "vision_mode": "speech_gated", # "speech_gated" (ultra-eco -90%) | "on_demand" (0 continuous) | "live_eco" (dHash continuous)
     "screen_fps": 0.5,
     "enable_overlay": True,
     "hud_enabled": True,
@@ -67,6 +68,8 @@ def _clamp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out["post_standby_cooldown"] = max(0.5, min(15.0, float(out.get("post_standby_cooldown", 3.5))))
     out["min_speech_rms"] = max(0, min(3000, int(out.get("min_speech_rms", 280))))
     out["screen_fps"] = max(0.2, min(2.0, float(out.get("screen_fps", 0.5))))
+    if out.get("vision_mode") not in ("speech_gated", "on_demand", "live_eco"):
+        out["vision_mode"] = "speech_gated"
     out["startup_delay_seconds"] = max(0, min(30, int(out.get("startup_delay_seconds", 3))))
     out["hud_enabled"] = bool(out.get("hud_enabled", True))
     out["hud_opacity"] = max(0.35, min(1.0, float(out.get("hud_opacity", 0.80))))
