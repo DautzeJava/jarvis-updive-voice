@@ -364,15 +364,18 @@ class ModularCardWindow(ModularGlassWindow):
 
         self._btn_zoom_out = self._mk_btn("A−", "Réduire texte & formules", lambda: self.adjust_font(-0.20))
         self._btn_zoom_in = self._mk_btn("A+", "Agrandir texte & formules", lambda: self.adjust_font(+0.20))
+        self._btn_snap = self._mk_btn("◫", "Ancrer (Droite / Gauche / Centre)", self._cycle_snap)
         self._btn_alpha = self._mk_btn("◐", "Changer la translucidité", self._cycle_opacity)
         self._btn_acrylic = self._mk_btn("✦", "Flou Acrylic Windows 11", self._toggle_acrylic)
         self._btn_pin = self._mk_btn("📌", "Épingler cette fenêtre", self._toggle_pin)
         self._btn_copy = self._mk_btn("📋", "Copier le contenu / LaTeX", self._copy_content)
         self._btn_paint = self._mk_btn("🎨", "Ouvrir dans Paint (PNG 2×)", self._open_in_paint)
         self._btn_close = self._mk_btn("✕", "Fermer cette fenêtre", self.close_window, hover_bg="rgba(239, 68, 68, 0.55)", color="#FCA5A5")
+        self._snap_idx = 0
         for b in (
             self._btn_zoom_out,
             self._btn_zoom_in,
+            self._btn_snap,
             self._btn_alpha,
             self._btn_acrylic,
             self._btn_pin,
@@ -437,6 +440,48 @@ class ModularCardWindow(ModularGlassWindow):
             self._pending_render = None
             self._push_to_js(data, auto_resize=True)
 
+    def _estimate_initial_box(self) -> tuple[int, int]:
+        p = self.payload
+        sc = self.font_scale
+        has_visual = bool(p.get("image_path") or p.get("mermaid") or p.get("functions") or p.get("bars") or p.get("shapes"))
+        has_text = bool(p.get("body") or p.get("formulas") or p.get("latex") or p.get("bullets") or p.get("choices"))
+        req_layout = str(p.get("layout") or "auto").lower()
+        is_split = (req_layout == "split") or (req_layout == "auto" and has_visual and has_text)
+        is_bento = bool(p.get("blocks")) or req_layout == "bento"
+        is_quiz = bool(p.get("choices") or p.get("_mode") == "quiz")
+
+        work, _dpr = _resolve_monitor_work_qt(p.get("monitor"))
+        if is_bento or is_split:
+            w = int(min(work.width() * 0.76, max(780, 880 * min(1.18, sc))))
+            h = int(min(work.height() * 0.80, max(380, 520 * min(1.15, sc))))
+            return w, h
+        if is_quiz:
+            w = int(min(work.width() * 0.52, max(580, 620 * min(1.20, sc))))
+            h = int(min(work.height() * 0.72, max(340, 390 * min(1.15, sc))))
+            return w, h
+
+        est_h = 170
+        est_h += len(p.get("formulas") or []) * int(90 * sc)
+        if p.get("latex"):
+            est_h += int(90 * sc)
+        if p.get("body"):
+            est_h += max(48, int((len(str(p["body"])) // 42 + 2) * 26 * sc))
+        if p.get("image_path"):
+            est_h += 390
+        if p.get("mermaid"):
+            est_h += 240
+        if p.get("functions") or p.get("bars") or p.get("shapes"):
+            est_h += int(p.get("height") or 340) + 30
+        if p.get("bullets"):
+            est_h += len(p["bullets"]) * int(30 * sc)
+        if p.get("items"):
+            est_h += len(p["items"]) * int(34 * sc)
+        if p.get("code"):
+            est_h += (str(p["code"]).count("\n") + 3) * int(22 * sc)
+        w = int(min(work.width() * 0.56, max(560, 620 * min(1.20, sc))))
+        h = int(min(work.height() * 0.82, max(220, est_h)))
+        return w, h
+
     def configure(
         self,
         window_id: str,
@@ -451,29 +496,7 @@ class ModularCardWindow(ModularGlassWindow):
         self.font_scale = max(0.65, min(2.60, float(font_scale)))
         self.pinned = bool(payload.get("pinned", False))
         self.set_glass_style(opacity=opacity, acrylic=acrylic)
-        # Compute a generous initial size immediately (even before JS measures exact height!)
-        p = self.payload
-        est_h = 160
-        est_h += len(p.get("formulas") or []) * int(92 * self.font_scale)
-        if p.get("latex"):
-            est_h += int(92 * self.font_scale)
-        if p.get("body"):
-            est_h += max(42, int((len(str(p["body"])) // 42 + 2) * 26 * self.font_scale))
-        if p.get("image_path"):
-            est_h += 390
-        if p.get("mermaid"):
-            est_h += 240
-        if p.get("functions") or p.get("bars") or p.get("shapes"):
-            est_h += int(p.get("height") or 340) + 30
-        if p.get("bullets"):
-            est_h += len(p["bullets"]) * int(30 * self.font_scale)
-        if p.get("items"):
-            est_h += len(p["items"]) * int(34 * self.font_scale)
-        if p.get("code"):
-            est_h += (str(p["code"]).count("\n") + 3) * int(22 * self.font_scale)
-        work, _dpr = _resolve_monitor_work_qt(p.get("monitor"))
-        init_w = int(min(work.width() * 0.78, max(580, self.sizeHint().width() + 24)))
-        init_h = int(min(work.height() * 0.84, max(220, est_h)))
+        init_w, init_h = self._estimate_initial_box()
         self.resize(init_w, init_h)
 
         self._apply_title_and_render(auto_resize=True)
@@ -484,7 +507,13 @@ class ModularCardWindow(ModularGlassWindow):
         for k in (
             "title",
             "subtitle",
+            "badge",
             "body",
+            "choices",
+            "correct_index",
+            "explanation",
+            "layout",
+            "blocks",
             "bullets",
             "code",
             "formulas",
@@ -517,29 +546,7 @@ class ModularCardWindow(ModularGlassWindow):
                 self.font_scale = max(0.65, round(self.font_scale - 0.30, 2))
         if updates.get("opacity") is not None or updates.get("acrylic") is not None:
             self.set_glass_style(opacity=updates.get("opacity"), acrylic=updates.get("acrylic"))
-        # Compute a generous initial size immediately (even before JS measures exact height!)
-        p = self.payload
-        est_h = 160
-        est_h += len(p.get("formulas") or []) * int(92 * self.font_scale)
-        if p.get("latex"):
-            est_h += int(92 * self.font_scale)
-        if p.get("body"):
-            est_h += max(42, int((len(str(p["body"])) // 42 + 2) * 26 * self.font_scale))
-        if p.get("image_path"):
-            est_h += 390
-        if p.get("mermaid"):
-            est_h += 240
-        if p.get("functions") or p.get("bars") or p.get("shapes"):
-            est_h += int(p.get("height") or 340) + 30
-        if p.get("bullets"):
-            est_h += len(p["bullets"]) * int(30 * self.font_scale)
-        if p.get("items"):
-            est_h += len(p["items"]) * int(34 * self.font_scale)
-        if p.get("code"):
-            est_h += (str(p["code"]).count("\n") + 3) * int(22 * self.font_scale)
-        work, _dpr = _resolve_monitor_work_qt(p.get("monitor"))
-        init_w = int(min(work.width() * 0.78, max(580, self.sizeHint().width() + 24)))
-        init_h = int(min(work.height() * 0.84, max(220, est_h)))
+        init_w, init_h = self._estimate_initial_box()
         self.resize(init_w, init_h)
 
         self._apply_title_and_render(auto_resize=True)
@@ -590,41 +597,40 @@ class ModularCardWindow(ModularGlassWindow):
         self.set_glass_style(acrylic=not self._acrylic)
         self._sync_btn_states()
 
+    def _cycle_snap(self) -> None:
+        """Quick 1-click spatial snap: Right Dock -> Left Dock -> Center Focus -> Bottom Right."""
+        work, _dpr = _resolve_monitor_work_qt(self.payload.get("monitor"))
+        self._snap_idx = (self._snap_idx + 1) % 4
+        m = 16
+        w, h = self.width(), self.height()
+        if self._snap_idx == 1:
+            self.move(work.right() - w - m, work.top() + 74)
+        elif self._snap_idx == 2:
+            self.move(work.left() + m, work.top() + 74)
+        elif self._snap_idx == 3:
+            self.move(work.left() + (work.width() - w) // 2, work.top() + max(74, (work.height() - h) // 2))
+        else:
+            self.move(work.right() - w - m, work.bottom() - h - m)
+
     def adjust_font(self, delta: float) -> None:
         self.font_scale = max(0.65, min(2.60, round(self.font_scale + delta, 2)))
-        # Compute a generous initial size immediately (even before JS measures exact height!)
-        p = self.payload
-        est_h = 160
-        est_h += len(p.get("formulas") or []) * int(92 * self.font_scale)
-        if p.get("latex"):
-            est_h += int(92 * self.font_scale)
-        if p.get("body"):
-            est_h += max(42, int((len(str(p["body"])) // 42 + 2) * 26 * self.font_scale))
-        if p.get("image_path"):
-            est_h += 390
-        if p.get("mermaid"):
-            est_h += 240
-        if p.get("functions") or p.get("bars") or p.get("shapes"):
-            est_h += int(p.get("height") or 340) + 30
-        if p.get("bullets"):
-            est_h += len(p["bullets"]) * int(30 * self.font_scale)
-        if p.get("items"):
-            est_h += len(p["items"]) * int(34 * self.font_scale)
-        if p.get("code"):
-            est_h += (str(p["code"]).count("\n") + 3) * int(22 * self.font_scale)
-        work, _dpr = _resolve_monitor_work_qt(p.get("monitor"))
-        init_w = int(min(work.width() * 0.78, max(580, self.sizeHint().width() + 24)))
-        init_h = int(min(work.height() * 0.84, max(220, est_h)))
+        init_w, init_h = self._estimate_initial_box()
         self.resize(init_w, init_h)
-
         self._apply_title_and_render(auto_resize=True)
 
     def _build_js_data(self) -> dict[str, Any]:
         p = self.payload
         js_data: dict[str, Any] = {
+            "_mode": p.get("_mode") or "card",
             "font_scale": self.font_scale,
             "subtitle": p.get("subtitle") or "",
+            "badge": p.get("badge") or "",
+            "layout": p.get("layout") or "auto",
+            "blocks": list(p.get("blocks") or []),
             "body": p.get("body") or "",
+            "choices": list(p.get("choices") or []),
+            "correct_index": p.get("correct_index"),
+            "explanation": p.get("explanation") or "",
             "latex": p.get("latex") or "",
             "formulas": list(p.get("formulas") or []),
             "bullets": list(p.get("bullets") or []),
@@ -673,11 +679,11 @@ class ModularCardWindow(ModularGlassWindow):
             if not isinstance(dims, dict):
                 return
             work, _dpr = _resolve_monitor_work_qt(self.payload.get("monitor"))
-            cw = int(dims.get("contentWidth") or 560)
-            ch = int(dims.get("contentHeight") or 220)
-            min_hdr_w = max(560, self.sizeHint().width() + 16)
-            target_w = int(min(work.width() * 0.80, max(min_hdr_w, cw + 40)))
-            target_h = int(min(work.height() * 0.84, max(210, ch + 96)))
+            cw = int(dims.get("contentWidth") or 600)
+            ch = int(dims.get("contentHeight") or 240)
+            min_hdr_w = max(560, self.sizeHint().width() + 12)
+            target_w = int(min(work.width() * 0.78, max(min_hdr_w, cw + 34)))
+            target_h = int(min(work.height() * 0.84, max(220, ch + 94)))
             self.resize(target_w, target_h)
             nx = max(work.left() + 12, min(work.right() - target_w - 14, self.x()))
             ny = max(work.top() + 12, min(work.bottom() - target_h - 14, self.y()))
@@ -936,11 +942,12 @@ class ModularHudController:
         self._window_order: list[str] = []
         self._pool: list[ModularCardWindow] = []
         self._counter = 0
+        self._layout_cycle_idx = 0
 
         self.pill = HudPillWindow(
             bg_opacity=self.hud_opacity,
             on_event=self._emit_ui_event,
-            on_arrange=self.arrange_windows,
+            on_arrange=self._cycle_workspace_layout,
             on_clear_all=lambda: self.hide_display("all"),
         )
         self.annot = AnnotationWindow()
@@ -1047,11 +1054,19 @@ class ModularHudController:
             acrylic=acrylic,
         )
         card.configure(wid, p, opacity=opacity, font_scale=fscale, acrylic=acrylic)
-        x, y = self._compute_card_pos(card, p.get("monitor"), str(p.get("position") or "near_hud"), len(self.windows))
+        pos_mode = str(p.get("position") or ("center" if mode == "quiz" else "near_hud"))
+        x, y = self._compute_card_pos(card, p.get("monitor"), pos_mode, len(self.windows))
         card.move(x, y)
         card.show()
         self.windows[wid] = card
         self._window_order.append(wid)
+
+        # Context-aware auto-tiling when 2+ modular windows are open (DuoZone / Bento workspace!)
+        ws_layout = str(p.get("workspace_layout") or "").strip().lower()
+        if ws_layout:
+            self.arrange_windows(workspace_layout=ws_layout)
+        elif len(self.windows) >= 2 and not p.get("position"):
+            self.arrange_windows(workspace_layout="auto")
 
         return {
             "ok": True,
@@ -1128,14 +1143,117 @@ class ModularHudController:
             self._place_pill()
         return {"ok": True, "verified": True, "monitor": self.monitor, "corner": self.corner, "opacity": self.hud_opacity}
 
-    def arrange_windows(self) -> dict[str, Any]:
-        for idx, wid in enumerate(list(self._window_order)):
-            w = self.windows.get(wid)
-            if w is not None:
-                x, y = self._compute_card_pos(w, self.monitor, "near_hud", idx)
-                w.move(x, y)
+    def _cycle_workspace_layout(self) -> None:
+        presets = ["auto", "side_by_side", "dock_right", "grid_2x2", "focus_center", "dock_left"]
+        self._layout_cycle_idx = (self._layout_cycle_idx + 1) % len(presets)
+        self.arrange_windows(workspace_layout=presets[self._layout_cycle_idx])
+
+    def arrange_windows(self, workspace_layout: str = "auto") -> dict[str, Any]:
+        """Context-aware spatial tiling (DuoZone / FancyZones / Bento): zero-overlap multi-window layouts."""
+        active_wins = [self.windows[wid] for wid in self._window_order if wid in self.windows]
+        n = len(active_wins)
+        if n == 0:
+            return {"ok": True, "verified": True, "arranged": 0, "workspace_layout": workspace_layout}
+
+        work, _dpr = _resolve_monitor_work_qt(self.monitor)
+        top_y = work.top() + self.pill.height() + 26
+        avail_h = max(320, work.bottom() - top_y - 16)
+        avail_w = max(560, work.width() - 32)
+        left_x = work.left() + 16
+        gap = 16
+
+        mode = (workspace_layout or "auto").strip().lower()
+        if mode == "auto":
+            if n == 1:
+                is_q = bool(active_wins[0].payload.get("choices") or active_wins[0].payload.get("_mode") == "quiz")
+                mode = "focus_center" if is_q else "dock_right"
+            elif n == 2:
+                has_q = any(bool(w.payload.get("choices") or w.payload.get("_mode") == "quiz") for w in active_wins)
+                mode = "study_split" if has_q else "side_by_side"
+            else:
+                mode = "grid_2x2"
+
+        if mode == "focus_center":
+            primary = active_wins[-1]
+            pw = min(int(avail_w * 0.60), max(560, primary.width()))
+            ph = min(avail_h, max(260, primary.height()))
+            primary.resize(pw, ph)
+            primary.move(left_x + (avail_w - pw) // 2, top_y + max(0, (avail_h - ph) // 3))
+            primary.raise_()
+            # Dock any secondary reference windows neatly along the right column
+            sec = active_wins[:-1]
+            if sec:
+                sw = min(460, max(360, int(avail_w * 0.28)))
+                sh = max(200, (avail_h - gap * (len(sec) - 1)) // len(sec))
+                for i, w in enumerate(sec):
+                    w.resize(sw, min(sh, max(220, w.height())))
+                    w.move(work.right() - sw - 16, top_y + i * (sh + gap))
+        elif mode in ("dock_right", "dock_left"):
+            col_w = min(660, max(520, int(avail_w * 0.42)))
+            slot_h = max(220, (avail_h - gap * (n - 1)) // n)
+            x = (work.right() - col_w - 16) if mode == "dock_right" else left_x
+            for i, w in enumerate(active_wins):
+                target_h = min(slot_h, max(240, w.height())) if n > 1 else min(avail_h, max(240, w.height()))
+                w.resize(min(col_w, max(540, w.width())) if n == 1 else col_w, target_h)
+                w.move(x if mode == "dock_left" else (work.right() - w.width() - 16), top_y + i * (slot_h + gap))
                 w.raise_()
-        return {"ok": True, "verified": True, "arranged": len(self.windows)}
+        elif mode == "study_split" and n >= 2:
+            # Orientation-aware study_split: horizontal on landscape monitors, vertical top/bottom on portrait monitors!
+            quiz_w = next((w for w in reversed(active_wins) if w.payload.get("choices") or w.payload.get("_mode") == "quiz"), active_wins[-1])
+            others = [w for w in active_wins if w is not quiz_w]
+            if avail_h > avail_w or avail_w < 1180:
+                qh = int((avail_h - gap) * 0.46)
+                quiz_w.resize(min(avail_w, max(540, quiz_w.width())), min(qh, max(320, quiz_w.height())))
+                quiz_w.move(left_x + max(0, (avail_w - quiz_w.width()) // 2), top_y)
+                quiz_w.raise_()
+                rem_y = top_y + quiz_w.height() + gap
+                rem_h = max(240, work.bottom() - rem_y - 16)
+                oh = max(220, (rem_h - gap * (len(others) - 1)) // len(others))
+                for i, ow in enumerate(others):
+                    ow.resize(min(avail_w, max(540, ow.width())), min(oh, max(240, ow.height())))
+                    ow.move(left_x + max(0, (avail_w - ow.width()) // 2), rem_y + i * (oh + gap))
+                    ow.raise_()
+            else:
+                qw = int((avail_w - gap) * 0.53)
+                rw = avail_w - gap - qw
+                quiz_w.resize(qw, min(avail_h, max(360, quiz_w.height())))
+                quiz_w.move(left_x, top_y)
+                quiz_w.raise_()
+                rh = max(220, (avail_h - gap * (len(others) - 1)) // len(others))
+                for i, ow in enumerate(others):
+                    ow.resize(rw, min(rh, max(260, ow.height())) if len(others) > 1 else min(avail_h, max(320, ow.height())))
+                    ow.move(left_x + qw + gap, top_y + i * (rh + gap))
+                    ow.raise_()
+        elif mode == "side_by_side":
+            if avail_h > avail_w or avail_w < 1180:
+                ch = max(240, (avail_h - gap * (n - 1)) // n)
+                for i, w in enumerate(active_wins):
+                    w.resize(min(avail_w, max(540, w.width())), min(ch, max(240, w.height())))
+                    w.move(left_x + max(0, (avail_w - w.width()) // 2), top_y + i * (ch + gap))
+                    w.raise_()
+            else:
+                cols = min(n, 3)
+                cw = max(420, (avail_w - gap * (cols - 1)) // cols)
+                for i, w in enumerate(active_wins):
+                    col = i % cols
+                    row = i // cols
+                    ch = min(avail_h if n <= cols else (avail_h - gap) // 2, max(260, w.height()))
+                    w.resize(cw, ch)
+                    w.move(left_x + col * (cw + gap), top_y + row * (ch + gap))
+                    w.raise_()
+        else:  # grid_2x2 (Bento grid across monitor!)
+            cols = 2 if n <= 4 else 3
+            rows = (n + cols - 1) // cols
+            cw = max(420, (avail_w - gap * (cols - 1)) // cols)
+            ch = max(240, (avail_h - gap * (rows - 1)) // rows)
+            for i, w in enumerate(active_wins):
+                col = i % cols
+                row = i // cols
+                w.resize(cw, ch)
+                w.move(left_x + col * (cw + gap), top_y + row * (ch + gap))
+                w.raise_()
+
+        return {"ok": True, "verified": True, "arranged": n, "workspace_layout": mode}
 
     def list_windows(self) -> dict[str, Any]:
         out = []
@@ -1194,6 +1312,8 @@ class ModularHudController:
                 self.pill.set_vision_active(bool(payload.get("active", False)))
             elif cmd == "show_card":
                 res = self.open_or_update_window("card", payload)
+            elif cmd == "show_quiz":
+                res = self.open_or_update_window("quiz", payload)
             elif cmd == "show_diagram":
                 res = self.open_or_update_window(str(payload.get("kind") or "diagram"), payload)
             elif cmd == "show_image":
@@ -1207,7 +1327,7 @@ class ModularHudController:
             elif cmd == "list_windows":
                 res = self.list_windows()
             elif cmd == "arrange_windows":
-                res = self.arrange_windows()
+                res = self.arrange_windows(str(payload.get("workspace_layout") or "auto"))
             elif cmd == "hide":
                 res = self.hide_display(str(payload.get("target") or "all"), payload.get("window_id"))
             else:

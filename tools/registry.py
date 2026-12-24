@@ -565,7 +565,7 @@ class ToolRegistry:
         if act == "arrange":
             if hud is None:
                 return {"ok": False, "verified": False, "error": "HUD non démarré."}
-            return hud.arrange_windows()
+            return hud.arrange_windows(workspace_layout=str(args.get("workspace_layout") or "auto"))
 
         if act == "style":
             if hud is None:
@@ -673,7 +673,7 @@ class ToolRegistry:
             res["image_cached"] = pulled.get("cached", False)
             return res
 
-        if act == "card":
+        if act in ("card", "quiz"):
             img_path = args.get("image_path")
             img_caption = None
             img_is_photo = False
@@ -684,13 +684,20 @@ class ToolRegistry:
                     img_caption = f"{pulled.get('title') or args['image_query']} ({pulled.get('source')})"
                     img_is_photo = pulled.get("source") != "Wikimedia Commons"
             return hud.show_card(
-                title=str(args.get("title") or "Jarvis"),
+                title=str(args.get("title") or ("Quiz Interactif" if act == "quiz" else "Jarvis")),
                 body=str(args.get("body") or ""),
                 bullets=args.get("bullets"),
                 code=args.get("code"),
                 formulas=args.get("formulas"),
                 latex=args.get("latex"),
                 mermaid=args.get("mermaid"),
+                choices=args.get("choices"),
+                correct_index=args.get("correct_index"),
+                explanation=args.get("explanation"),
+                layout=str(args.get("layout") or "auto"),
+                blocks=args.get("blocks"),
+                workspace_layout=args.get("workspace_layout"),
+                badge=args.get("badge"),
                 functions=args.get("functions"),
                 x_range=args.get("x_range"),
                 shapes=args.get("shapes"),
@@ -701,14 +708,15 @@ class ToolRegistry:
                 image_is_photo=img_is_photo,
                 subtitle=args.get("subtitle"),
                 monitor=args.get("monitor"),
-                position=str(args.get("position") or "near_hud"),
-                ttl_seconds=float(args.get("ttl_seconds") or 55.0),
+                position=args.get("position"),
+                ttl_seconds=float(args.get("ttl_seconds") or (90.0 if act == "quiz" else 55.0)),
                 pinned=bool(args.get("pinned", False)),
                 window_id=args.get("window_id"),
                 font_scale=args.get("font_scale"),
                 font_size=args.get("font_size"),
                 opacity=args.get("opacity"),
                 acrylic=args.get("acrylic"),
+                is_quiz=(act == "quiz"),
             )
 
         if act == "mermaid":
@@ -1255,40 +1263,47 @@ class ToolRegistry:
             )
         )
 
-        # 18. Modular Live Scientific Display (KaTeX LaTeX + Mermaid + Plots + Instant Web Image Pull + Paint Export)
+        # 18. Context-Adaptive Generative Modular HUD (A2UI Bento + Interactive Quiz + KaTeX + Mermaid + Web Images + Tiling)
         self.register(
             ToolSpec(
                 name="hud_display",
                 domain="hud",
                 mutating=True,
                 read_only_actions=frozenset({"status", "list"}),
-                description="Live modular draggable/resizable translucent HUD windows (zero focus theft): card (can combine KaTeX LaTeX formulas + prose + Mermaid diagram + math plot + pulled web image_query all at once!), web_image (instant Wikimedia/DuckDuckGo scientific diagram or photo pull), mermaid (Mermaid.js flowchart/schema), style (resize text via font_delta='bigger'/'smaller' or font_scale/font_size, adjust opacity/acrylic), plot, diagram, bar_chart, checklist, image, annotate, move, arrange, list, hide, status.",
+                description="Context-adaptive modular translucent HUD windows (zero focus theft): quiz (interactive A/B/C/D cards with optional KaTeX & hidden spoiler explanation), card (auto-adapts stack/split/bento layout with KaTeX + Mermaid + plots + web image_query + A2UI blocks), web_image, mermaid, style (font_delta/font_scale/opacity/acrylic), arrange (smart tiling: auto/study_split/side_by_side/dock_right/dock_left/grid_2x2/focus_center), plot, diagram, bar_chart, checklist, image, annotate, move, list, hide, status.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "action": {
                             "type": "STRING",
-                            "enum": ["card", "web_image", "mermaid", "style", "diagram", "plot", "bar_chart", "checklist", "image", "annotate", "move", "arrange", "list", "hide", "status"],
+                            "enum": ["quiz", "card", "web_image", "mermaid", "style", "diagram", "plot", "bar_chart", "checklist", "image", "annotate", "move", "arrange", "list", "hide", "status"],
                         },
                         "window_id": {"type": "STRING", "description": "Optional target modular window id or title substring"},
                         "title": {"type": "STRING"},
                         "subtitle": {"type": "STRING"},
-                        "body": {"type": "STRING", "description": "Supports inline/block KaTeX LaTeX $$...$$ automatically"},
-                        "formulas": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Pure LaTeX formulas rendered with KaTeX (e.g. '\\oint_{\\partial\\Omega} \\vec{E}\\cdot d\\vec{S} = \\frac{Q_{\\text{int}}}{\\varepsilon_0}')"},
+                        "badge": {"type": "STRING"},
+                        "layout": {"type": "STRING", "enum": ["auto", "stack", "split", "bento"], "description": "Card internal layout: auto (split when text+visual), stack, split (2-col), bento (multi-tile)"},
+                        "workspace_layout": {"type": "STRING", "enum": ["auto", "study_split", "side_by_side", "dock_right", "dock_left", "grid_2x2", "focus_center"], "description": "Multi-window tiling preset across screen"},
+                        "body": {"type": "STRING", "description": "Question text (for quiz) or prose with inline/block KaTeX $$...$$"},
+                        "choices": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "For quiz: 2-4 clickable answer choices (supports KaTeX, e.g. ['$F/2$', '$F/4$', '$2F$', '$F$'])"},
+                        "correct_index": {"type": "INTEGER", "description": "0-based index of right choice (hidden until user clicks or reveals!)"},
+                        "explanation": {"type": "STRING", "description": "Hidden spoiler explanation shown only after user clicks/reveals"},
+                        "blocks": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "A2UI Bento tiles: [{type:'formula'|'prose'|'bullets'|'code'|'callout'|'metric'|'mermaid'|'quiz', title, content, span:1|2}]"},
+                        "formulas": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Pure LaTeX formulas rendered with KaTeX"},
                         "latex": {"type": "STRING", "description": "Single main LaTeX formula"},
-                        "mermaid": {"type": "STRING", "description": "Mermaid.js diagram code (e.g. 'graph LR; A[Charge Q] --> B[Flux E];')"},
-                        "image_query": {"type": "STRING", "description": "Search & instantly pop a scientific diagram or web image (e.g. 'Gauss law electric flux diagram', 'cycle de Carnot')"},
+                        "mermaid": {"type": "STRING", "description": "Mermaid.js diagram code"},
+                        "image_query": {"type": "STRING", "description": "Search & instantly pop a scientific diagram or web image"},
                         "bullets": {"type": "ARRAY", "items": {"type": "STRING"}},
                         "code": {"type": "STRING"},
                         "font_scale": {"type": "NUMBER", "description": "Text & LaTeX zoom multiplier (0.65 to 2.6, default 1.15)"},
-                        "font_size": {"type": "INTEGER", "description": "Target body font size in pt (e.g. 18, 24, 30)"},
-                        "font_delta": {"type": "STRING", "enum": ["bigger", "smaller"], "description": "Use for 'écris plus grand' / 'plus petit'"},
-                        "acrylic": {"type": "BOOLEAN", "description": "Enable/disable Windows 11 frosted Acrylic blur"},
-                        "functions": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For plot: [{expr:'sin(x)', label:'sin', color:'#38BDF8'}]"},
+                        "font_size": {"type": "INTEGER", "description": "Target body font size in pt"},
+                        "font_delta": {"type": "STRING", "enum": ["bigger", "smaller"]},
+                        "acrylic": {"type": "BOOLEAN"},
+                        "functions": {"type": "ARRAY", "items": {"type": "OBJECT"}},
                         "x_range": {"type": "ARRAY", "items": {"type": "NUMBER"}},
-                        "shapes": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For diagram: [{type:'rect'|'oval'|'arrow'|'line'|'text', x, y, w, h, text, color}]"},
-                        "bars": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For bar_chart: [{label:'A', value:42, color:'#38BDF8'}]"},
-                        "items": {"type": "ARRAY", "items": {"type": "OBJECT"}, "description": "For checklist: [{text:'...', done:false}]"},
+                        "shapes": {"type": "ARRAY", "items": {"type": "OBJECT"}},
+                        "bars": {"type": "ARRAY", "items": {"type": "OBJECT"}},
+                        "items": {"type": "ARRAY", "items": {"type": "OBJECT"}},
                         "image_path": {"type": "STRING"},
                         "kind": {"type": "STRING", "enum": ["box", "circle", "arrow", "label"]},
                         "x": {"type": "INTEGER"},
@@ -1299,9 +1314,9 @@ class ToolRegistry:
                         "height": {"type": "INTEGER"},
                         "label": {"type": "STRING"},
                         "color": {"type": "STRING"},
-                        "monitor": {"type": "STRING", "description": "primary, left, right, top, bottom, or 1..3"},
+                        "monitor": {"type": "STRING"},
                         "corner": {"type": "STRING", "enum": ["top_right", "top_left", "bottom_right", "bottom_left"]},
-                        "opacity": {"type": "NUMBER", "description": "Glass background opacity (0.25..0.96; default 0.60 see-through)"},
+                        "opacity": {"type": "NUMBER"},
                         "position": {"type": "STRING", "enum": ["near_hud", "center"]},
                         "ttl_seconds": {"type": "NUMBER"},
                         "pinned": {"type": "BOOLEAN"},

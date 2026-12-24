@@ -517,20 +517,34 @@ def test_hud_and_instant_canvas() -> None:
         sty = hud.style_window(window_id=gauss_wid, font_delta="bigger", opacity=0.45, acrylic=True)
         assert sty["ok"] and sty["font_scale"] > 1.30 and abs(sty["opacity"] - 0.45) < 0.02 and sty["acrylic"] is True, f"style_window failed: {sty}"
 
-        # Open a SECOND independent modular window simultaneously!
+        # Open a SECOND independent modular window (Interactive Quiz!) + verify zero-overlap study_split tiling!
         t1 = _time.perf_counter()
-        p_res = hud.show_diagram(
-            title="Graphe sin(x)",
-            kind="plot",
-            functions=[{"expr": "sin(x)", "label": "sin(x)", "color": "#38BDF8"}],
-            x_range=[-6.28, 6.28],
+        p_res = hud.show_card(
+            title="Quiz Électrostatique — Q1",
+            subtitle="PHYS-H-1001",
+            body="Comment varie la force électrostatique si la distance double ?",
+            choices=["Divisée par 2", "Divisée par 4", "Multipliée par 2", "Inchangée"],
+            correct_index=1,
+            explanation="Par la loi de Coulomb, $F \\propto 1/r^2$.",
+            is_quiz=True,
             ttl_seconds=20.0,
         )
         plot_ms = (_time.perf_counter() - t1) * 1000.0
-        assert p_res["ok"] and p_res["verified"], f"show_diagram(plot) failed: {p_res}"
+        assert p_res["ok"] and p_res["verified"], f"show_card(quiz) failed: {p_res}"
+
+        arr_res = hud.arrange_windows("study_split")
+        assert arr_res["ok"] and arr_res["arranged"] == 2 and arr_res["workspace_layout"] == "study_split"
 
         lw = hud.list_windows()
         assert lw["ok"] and lw["count"] == 2, f"Expected 2 simultaneous modular windows, got: {lw}"
+        w0, w1 = lw["windows"][0], lw["windows"][1]
+        no_overlap = (
+            (w0["x"] + w0["width"] <= w1["x"] + 2)
+            or (w1["x"] + w1["width"] <= w0["x"] + 2)
+            or (w0["y"] + w0["height"] <= w1["y"] + 2)
+            or (w1["y"] + w1["height"] <= w0["y"] + 2)
+        )
+        assert no_overlap, f"Windows overlapped in study_split: {lw['windows']}"
 
         # Move an individual modular window independently
         mv_w = hud.reconfigure(window_id=gauss_wid, x=140, y=140)

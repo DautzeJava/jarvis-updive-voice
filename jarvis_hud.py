@@ -329,6 +329,13 @@ class JarvisHUD:
         formulas: list[str] | None = None,
         latex: str | None = None,
         mermaid: str | None = None,
+        choices: list[str] | None = None,
+        correct_index: int | None = None,
+        explanation: str | None = None,
+        layout: str = "auto",
+        blocks: list[dict[str, Any]] | None = None,
+        workspace_layout: str | None = None,
+        badge: str | None = None,
         functions: list[dict[str, Any]] | None = None,
         x_range: list[float] | None = None,
         shapes: list[dict[str, Any]] | None = None,
@@ -339,17 +346,18 @@ class JarvisHUD:
         image_is_photo: bool = False,
         subtitle: str | None = None,
         monitor: str | None = None,
-        position: str = "near_hud",
-        ttl_seconds: float = 45.0,
+        position: str | None = None,
+        ttl_seconds: float = 55.0,
         pinned: bool = False,
         window_id: str | None = None,
         font_scale: float | None = None,
         font_size: int | None = None,
         opacity: float | None = None,
         acrylic: bool | None = None,
+        is_quiz: bool = False,
     ) -> dict[str, Any]:
         return self._call(
-            "show_card",
+            "show_quiz" if is_quiz else "show_card",
             {
                 "title": (title or "Jarvis")[:80],
                 "body": body or "",
@@ -358,6 +366,13 @@ class JarvisHUD:
                 "formulas": list(formulas or [])[:10],
                 "latex": latex or "",
                 "mermaid": mermaid or "",
+                "choices": list(choices or [])[:6],
+                "correct_index": correct_index,
+                "explanation": explanation or "",
+                "layout": str(layout or "auto").strip().lower(),
+                "blocks": list(blocks or [])[:12],
+                "workspace_layout": workspace_layout or "",
+                "badge": badge or "",
                 "functions": list(functions or []),
                 "x_range": list(x_range or [-6.0, 6.0]),
                 "shapes": list(shapes or []),
@@ -368,8 +383,8 @@ class JarvisHUD:
                 "image_is_photo": bool(image_is_photo),
                 "subtitle": subtitle or "",
                 "monitor": monitor or self.monitor,
-                "position": position,
-                "ttl_seconds": float(ttl_seconds or 45.0),
+                "position": position or "",
+                "ttl_seconds": float(ttl_seconds or 55.0),
                 "pinned": bool(pinned),
                 "window_id": window_id,
                 "font_scale": font_scale,
@@ -509,8 +524,8 @@ class JarvisHUD:
     def list_windows(self) -> dict[str, Any]:
         return self._call("list_windows", {}, wait=True)
 
-    def arrange_windows(self) -> dict[str, Any]:
-        return self._call("arrange_windows", {}, wait=True)
+    def arrange_windows(self, workspace_layout: str = "auto") -> dict[str, Any]:
+        return self._call("arrange_windows", {"workspace_layout": str(workspace_layout or "auto")}, wait=True)
 
     def show_annotation(
         self,
