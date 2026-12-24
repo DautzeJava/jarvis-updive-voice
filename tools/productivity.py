@@ -55,8 +55,22 @@ def clipboard_action(action: str = "get", text: str | None = None) -> dict[str, 
         return {"ok": False, "verified": False, "error": str(exc)}
 
 
+def _show_windows_toast(title: str, body: str) -> None:
+    """Display a native Windows 11 Toast notification (non-blocking best-effort)."""
+    try:
+        from windows_toasts import Toast, WindowsToaster
+
+        toaster = WindowsToaster("Jarvis")
+        toast = Toast()
+        toast.text_fields = [title, body]
+        toaster.show_toast(toast)
+    except Exception:
+        pass
+
+
 def _timer_ring(label: str) -> None:
     print(f"\n[MINUTEUR TERMINÉ] {label} !", flush=True)
+    threading.Thread(target=_show_windows_toast, args=("Minuteur Jarvis terminé", label), daemon=True).start()
     if winsound is not None:
         try:
             for _ in range(3):
@@ -209,3 +223,75 @@ def quick_pc_action(action: str, region: str = "full") -> dict[str, Any]:
             return {"ok": False, "verified": False, "error": str(exc)}
 
     return {"ok": False, "verified": False, "error": f"Action rapide inconnue : '{act}'"}
+
+
+def trash_file(path_str: str) -> dict[str, Any]:
+    """Safely move a file or folder to the Windows Recycle Bin via send2trash (reversible!)."""
+    if not path_str or not path_str.strip():
+        return {"ok": False, "verified": False, "error": "Chemin manquant pour la corbeille."}
+    target = Path(os.path.expandvars(path_str.strip())).expanduser().resolve()
+    if not target.exists():
+        return {"ok": False, "verified": False, "error": f"Introuvable : {target}"}
+    try:
+        from send2trash import send2trash
+
+        send2trash(str(target))
+        gone = not target.exists()
+        return {"ok": gone, "verified": gone, "action": "trash", "trashed_path": str(target)}
+    except Exception as exc:
+        return {"ok": False, "verified": False, "error": f"Échec mise à la corbeille : {exc}"}
+
+
+def archive_action(
+    action: str = "list",
+    archive_path: str = "",
+    dest_dir: str | None = None,
+) -> dict[str, Any]:
+    """List or safely extract (anti-Zip-Slip) .zip archives via stdlib zipfile."""
+    import zipfile
+
+    if not archive_path or not archive_path.strip():
+        return {"ok": False, "verified": False, "error": "Chemin d'archive manquant."}
+    arc = Path(os.path.expandvars(archive_path.strip())).expanduser().resolve()
+    if not arc.is_file() or not zipfile.is_zipfile(arc):
+        return {"ok": False, "verified": False, "error": f"Archive ZIP invalide ou introuvable : {arc}"}
+
+    act = (action or "list").strip().lower()
+    try:
+        with zipfile.ZipFile(arc, "r") as zf:
+            names = zf.namelist()
+            if act == "list":
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "action": "archive_list",
+                    "archive": str(arc),
+                    "count": len(names),
+                    "items": names[:40],
+                }
+            if act == "extract":
+                out_dir = (
+                    Path(os.path.expandvars(dest_dir.strip())).expanduser().resolve()
+                    if dest_dir and dest_dir.strip()
+                    else arc.parent / arc.stem
+                )
+                out_dir.mkdir(parents=True, exist_ok=True)
+                extracted = 0
+                for member in zf.infolist():
+                    target = (out_dir / member.filename).resolve()
+                    # Strict anti-Zip-Slip boundary check
+                    if not str(target).startswith(str(out_dir)):
+                        continue
+                    zf.extract(member, out_dir)
+                    extracted += 1
+                return {
+                    "ok": True,
+                    "verified": out_dir.is_dir() and extracted > 0,
+                    "action": "archive_extract",
+                    "archive": str(arc),
+                    "extracted_to": str(out_dir),
+                    "extracted_count": extracted,
+                }
+        return {"ok": False, "verified": False, "error": f"Action archive inconnue : '{act}'"}
+    except Exception as exc:
+        return {"ok": False, "verified": False, "error": f"Erreur archive : {exc}"}

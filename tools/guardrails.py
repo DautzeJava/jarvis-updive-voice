@@ -28,18 +28,18 @@ USER_CHALLENGE_REGEX = re.compile(
 # Detects when Jarvis insists something IS visible/open/at page N without looking at a screenshot
 VISUAL_AFFIRMATION_REGEX = re.compile(
     r"\b("
-    r"oui|si|pourtant|bien affich[eé]e?s?|bien ouverte?s?|bien [àa] la page|bien visible|"
+    r"oui|pourtant|bien affich[eé]e?s?|bien ouverte?s?|bien [àa] la page|bien visible|"
     r"est (?:bien )?affich[eé]e?|l'[eé]cran affiche|je confirme|nous sommes (?:bien )?[àa] la page|"
     r"je suis (?:bien )?[àa] la page|tu es (?:bien )?[àa] la page"
-    r")\b",
+    r")\b|(?:^|[.!?]\s*)si[\s,]+",
     flags=re.IGNORECASE,
 )
 
-# Prevents false positives when Jarvis honestly reports an error, asks a question, or explains why it failed
+# Prevents false positives ONLY on negative/error clauses (NOT polite closing questions like "veux-tu autre chose ?")
 NEGATIVE_OR_QUESTION_REGEX = re.compile(
     r"\b("
     r"je n'ai pas|n'a pas|impossible|échoué|erreur|introuvable|aucun|"
-    r"plusieurs|lequel|laquelle|lesquels|veux-tu|souhaites-tu|peux-tu confirmer|"
+    r"plusieurs|lequel|laquelle|lesquels|peux-tu confirmer|"
     r"je ne peux pas|ne fonctionne pas|déjà au (?:maximum|minimum)"
     r")\b",
     flags=re.IGNORECASE,
@@ -118,14 +118,14 @@ DOMAIN_CLAIM_PATTERNS: dict[str, re.Pattern[str]] = {
 
 DOMAIN_TOOL_HINTS: dict[str, str] = {
     "system_audio": "audio_control",
-    "system_display": "brightness_control",
-    "system_media": "media_control",
-    "document": "document_action ou open_file_or_folder(page=N)",
+    "system_display": "system_control(category='brightness')",
+    "system_media": "system_control(category='media')",
+    "document": "document_action ou file_action(action='open', page=N)",
     "scroll": "scroll_active_window",
     "browser": "browser_action",
-    "ui_control": "click_ui_element, type_into_field ou click_screen_text",
-    "productivity": "clipboard_action, timer_alarm ou quick_pc_action",
-    "generic_action": "l'outil PC correspondant (open_file_or_folder, launch_app, click_ui_element, window_action, etc.)",
+    "ui_control": "interact_ui (ref/target/OCR)",
+    "productivity": "productivity_action",
+    "generic_action": "l'outil PC correspondant (file_action, launch_app, interact_ui, window_action, etc.)",
 }
 
 # Keyboard keys that MUST NEVER be faked via keyboard_action because dedicated native APIs exist
@@ -168,11 +168,13 @@ class ToolOutcome:
     verified: bool
     ambiguous: bool = False
     screen_verified: bool = False
+    visual_matches: bool | None = None
+    page_opened: int | None = None
 
 
 @dataclass
 class TurnActionGuard:
-    """Per-turn ground-truth ledger detecting missing, mismatched, or contradicted action claims."""
+    """Per-turn ground-truth ledger detecting missing, mismatched, unverified, or contradicted claims."""
 
     outcomes: list[ToolOutcome] = field(default_factory=list)
     correction_sent: bool = False
@@ -181,6 +183,7 @@ class TurnActionGuard:
     def reset(self) -> None:
         self.outcomes.clear()
         self.correction_sent = False
+        self.last_user_text = ""
 
     def record_user_text(self, text: str) -> None:
         self.last_user_text = text
@@ -192,6 +195,8 @@ class TurnActionGuard:
         mutating: bool,
         result: dict[str, Any],
     ) -> None:
+        vm = result.get("visual_matches")
+        pg = result.get("page_opened")
         self.outcomes.append(
             ToolOutcome(
                 tool=tool,
@@ -205,17 +210,25 @@ class TurnActionGuard:
                     or result.get("screen_attached")
                     or tool == "verify_screen_visual"
                 ),
+                visual_matches=bool(vm) if vm is not None else None,
+                page_opened=int(pg) if isinstance(pg, int) else None,
             )
         )
 
     @staticmethod
     def detect_claimed_domains(spoken_text: str) -> set[str]:
-        if not spoken_text or NEGATIVE_OR_QUESTION_REGEX.search(spoken_text):
+        if not spoken_text:
             return set()
+        # Evaluate clause-by-clause so a negative clause doesn't mask a false positive claim in another clause
         found: set[str] = set()
-        for domain, pattern in DOMAIN_CLAIM_PATTERNS.items():
-            if pattern.search(spoken_text):
-                found.add(domain)
+        clauses = re.split(r"[.!?;\n]+", spoken_text)
+        for clause in clauses:
+            c = clause.strip()
+            if not c or NEGATIVE_OR_QUESTION_REGEX.search(c):
+                continue
+            for domain, pattern in DOMAIN_CLAIM_PATTERNS.items():
+                if pattern.search(c):
+                    found.add(domain)
         return found
 
     def evaluate_turn(self, full_spoken_text: str) -> str | None:
@@ -223,18 +236,28 @@ class TurnActionGuard:
         if self.correction_sent:
             return None
 
-        # Vector 5 (CRITICAL): User doubted/challenged what is on screen ("tu y es pas", "tu l'as pas affiché",
-        # "tu hallucines"), and Jarvis insisted ("si", "oui, bien affiché") WITHOUT taking a real screenshot!
+        # Vector 5 (CRITICAL): User doubted/challenged what is on screen, and Jarvis insisted WITHOUT a passing screenshot!
         if self.last_user_text and USER_CHALLENGE_REGEX.search(self.last_user_text):
-            has_visual_check = any(o.screen_verified and o.ok for o in self.outcomes)
-            if not has_visual_check and full_spoken_text and not NEGATIVE_OR_QUESTION_REGEX.search(full_spoken_text):
-                if VISUAL_AFFIRMATION_REGEX.search(full_spoken_text) or self.detect_claimed_domains(full_spoken_text):
+            visual_checks = [o for o in self.outcomes if o.screen_verified and o.ok]
+            is_affirming = bool(
+                full_spoken_text
+                and not NEGATIVE_OR_QUESTION_REGEX.search(full_spoken_text)
+                and (VISUAL_AFFIRMATION_REGEX.search(full_spoken_text) or self.detect_claimed_domains(full_spoken_text))
+            )
+            if is_affirming:
+                if not visual_checks:
                     self.correction_sent = True
                     return (
                         "ALERTE SYSTÈME CRITIQUE : L'utilisateur conteste ou vérifie ce qui est affiché à l'écran, "
                         "mais tu as répondu 'oui/si' SANS prendre de capture visuelle ! "
                         "Appelle OBLIGATOIREMENT verify_screen_visual(expectation=...) MAINTENANT pour regarder "
                         "une vraie capture d'écran avant de répondre, et reconnais honnêtement ton erreur si l'écran montre autre chose."
+                    )
+                if visual_checks[-1].visual_matches is False:
+                    self.correction_sent = True
+                    return (
+                        "ALERTE SYSTÈME CRITIQUE : verify_screen_visual a retourné visual_matches=False (FAUX) ! "
+                        "Ne contredis PAS la capture d'écran : reconnais honnêtement que ce n'est pas affiché et corrige."
                     )
 
         claimed = self.detect_claimed_domains(full_spoken_text)
@@ -243,7 +266,7 @@ class TurnActionGuard:
 
         mutating_outcomes = [o for o in self.outcomes if o.mutating]
 
-        # Vector 1 & 2: Claimed an action succeeded, but ZERO mutating tools ran (even if a read-only tool ran!)
+        # Vector 1 & 2: Claimed an action succeeded, but ZERO mutating tools ran
         if not mutating_outcomes:
             self.correction_sent = True
             specific = [d for d in claimed if d != "generic_action"]
@@ -254,31 +277,37 @@ class TurnActionGuard:
                 "et attends la réponse vérifiée avant de confirmer."
             )
 
-        # Vector 3: Specific domain claimed (e.g. volume, brightness, document page, scroll) without matching domain tool!
+        # Vector 3: Specific domain claimed must be backed by a SUCCEEDED & VERIFIED mutating tool!
         specific_domains = [d for d in claimed if d != "generic_action"]
-        executed_domains = {o.domain for o in mutating_outcomes}
-        # Note: open_file_or_folder(page=N) lives in domain "files" but can satisfy "document" when page_opened is set
+        verified_mut = [o for o in mutating_outcomes if o.ok and o.verified and not o.ambiguous]
+        executed_domains = {o.domain for o in verified_mut}
         for dom in specific_domains:
-            if dom == "document" and ("document" in executed_domains or any(o.tool == "open_file_or_folder" for o in mutating_outcomes)):
+            if dom == "document" and (
+                "document" in executed_domains
+                or any(o.tool in ("open_file_or_folder", "file_action") and o.page_opened is not None for o in verified_mut)
+            ):
                 continue
             if dom == "ui_control" and ("ui_control" in executed_domains or "gui" in executed_domains):
+                continue
+            if dom in ("system_display", "system_media") and "system" in executed_domains:
                 continue
             if dom not in executed_domains:
                 self.correction_sent = True
                 hint = DOMAIN_TOOL_HINTS.get(dom, dom)
                 return (
-                    f"ALERTE SYSTÈME : Tu as annoncé un changement ({dom}) sans appeler {hint}. "
-                    f"Appelle {hint} maintenant pour effectuer réellement l'action et lire le résultat exact."
+                    f"ALERTE SYSTÈME : Tu as annoncé un changement ({dom}) sans résultat vérifié de {hint}. "
+                    f"Appelle {hint} maintenant (ou reconnais l'échec) avant de confirmer."
                 )
 
-        # Vector 4: Contradiction — the latest mutating tool FAILED or was AMBIGUOUS, yet Jarvis claimed success!
-        latest = mutating_outcomes[-1]
-        if not latest.ok or latest.ambiguous:
+        # Vector 4: Contradiction — ANY mutating tool in this turn failed, was ambiguous, or unverified!
+        failed = [o for o in mutating_outcomes if (not o.ok or o.ambiguous or not o.verified)]
+        if failed:
+            bad = failed[-1]
             self.correction_sent = True
             return (
-                f"ALERTE SYSTÈME : Ton dernier outil ({latest.tool}) a renvoyé ok={latest.ok}, "
-                f"ambiguous={latest.ambiguous}. Ne prétends PAS que l'action a réussi : "
-                "corrige-toi honnêtement auprès de l'utilisateur ou demande-lui de préciser."
+                f"ALERTE SYSTÈME : L'outil {bad.tool} a renvoyé ok={bad.ok}, verified={bad.verified}, "
+                f"ambiguous={bad.ambiguous}. Ne prétends PAS que l'action a réussi : "
+                "corrige-toi honnêtement auprès de l'utilisateur ou vérifie visuellement."
             )
 
         return None

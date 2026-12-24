@@ -29,15 +29,17 @@ from config_manager import load_config
 from tools.reasoning import deep_think_and_research
 
 
+_SECRET_LOCK = threading.Lock()
 _SECRET_CACHE: dict[str, tuple[float, str]] = {}
 
 
 def _resolve_secret(env_name: str, config_key: str) -> str:
-    """Resolve an API key (cached 30s) from process env, Jarvis config.json, or Windows Registry."""
+    """Resolve an API key (thread-safe 30s cache) from process env, Jarvis config.json, or Windows Registry."""
     now = time.monotonic()
-    hit = _SECRET_CACHE.get(env_name)
-    if hit is not None and (now - hit[0]) < 30.0:
-        return hit[1]
+    with _SECRET_LOCK:
+        hit = _SECRET_CACHE.get(env_name)
+        if hit is not None and (now - hit[0]) < 30.0:
+            return hit[1]
 
     found = (os.environ.get(env_name) or "").strip()
     if not found:
@@ -64,7 +66,8 @@ def _resolve_secret(env_name: str, config_key: str) -> str:
                     continue
         except Exception:
             pass
-    _SECRET_CACHE[env_name] = (now, found)
+    with _SECRET_LOCK:
+        _SECRET_CACHE[env_name] = (now, found)
     return found
 
 
@@ -331,6 +334,28 @@ class PlaywrightWorker:
                     reply_q.put({"ok": True, "verified": True, "action": "close"})
                     continue
 
+                if act == "scrape_isolated":
+                    # Isolated ephemeral page so firecrawl_scrape NEVER clobbers playwright_automate's persistent page!
+                    url = str(args.get("url") or "").strip()
+                    if not url:
+                        reply_q.put({"ok": False, "verified": False, "error": "URL manquante."})
+                        continue
+                    if not url.startswith(("http://", "https://")):
+                        url = "https://" + url
+                    _ensure_page(headless=True)
+                    temp_page = context.new_page()
+                    try:
+                        temp_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                        time.sleep(0.25)
+                        snap = _page_snapshot(temp_page, max_chars=int(args.get("max_chars", 1600)))
+                        reply_q.put({"ok": True, "verified": True, "action": "scrape_isolated", **snap})
+                    finally:
+                        try:
+                            temp_page.close()
+                        except Exception:
+                            pass
+                    continue
+
                 if act == "goto":
                     url = str(args.get("url") or "").strip()
                     if not url:
@@ -557,9 +582,9 @@ def firecrawl_scrape(
             # Fall through cleanly to local Playwright extraction!
             print(f"[Firecrawl] API fallback to local Playwright: {exc}")
 
-    # Free local fallback when FIRECRAWL_API_KEY is not set (or API unreachable)
+    # Free local fallback when FIRECRAWL_API_KEY is not set (isolated temp page — never clobbers playwright_automate!)
     if m in ("scrape", "map"):
-        pw_res = _PW_WORKER.call("goto", {"url": target, "headless": True, "max_chars": max_chars})
+        pw_res = _PW_WORKER.call("scrape_isolated", {"url": target, "max_chars": max_chars})
         if not pw_res.get("ok"):
             return pw_res
         if m == "map":

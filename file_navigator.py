@@ -557,6 +557,22 @@ class FastFileNavigator:
         candidate = Path(os.path.expandvars(folder)).expanduser()
         if candidate.is_dir():
             return candidate
+        # CRITICAL: Never silently fuzzy-match an ancestor folder when given an existing file (e.g. .zip) or explicit path!
+        if candidate.exists() or candidate.is_absolute() or (":\\" in folder) or (":/" in folder):
+            return None
+
+        # Check persistent local memory aliases first (e.g. "mon cours de physique" -> UV/PHYS-H-1001)
+        try:
+            from tools.memory_store import resolve_alias
+
+            aliased = resolve_alias(folder)
+            if aliased:
+                ap = Path(os.path.expandvars(aliased)).expanduser()
+                if ap.is_dir():
+                    return ap
+        except Exception:
+            pass
+
         shortcuts = self._known_folder_shortcuts()
         norm = normalize_text(folder)
         if norm in shortcuts and shortcuts[norm].is_dir():
@@ -710,16 +726,42 @@ class FastFileNavigator:
         if not norm_q:
             return {"ok": False, "error": "Requête de recherche vide.", "results": []}
 
-        # Strip spoken French filler words & expand chapter/subject abbreviations ("chapitre 2" -> ch02/chap2)
+        # Strip spoken French filler words, convert written French numbers ("deux"->"2"), & expand chapter forms
+        _FR_NUMS = {
+            "un": "1", "une": "1", "deux": "2", "trois": "3", "quatre": "4", "cinq": "5",
+            "six": "6", "sept": "7", "huit": "8", "neuf": "9", "dix": "10",
+            "onze": "11", "douze": "12", "treize": "13", "quatorze": "14", "quinze": "15",
+            "seize": "16", "dix-sept": "17", "dix-huit": "18", "dix-neuf": "19", "vingt": "20",
+        }
         _STOP = {
             "mon", "ma", "mes", "le", "la", "les", "de", "du", "des", "un", "une",
             "sur", "dans", "avec", "pour", "cours", "fichier", "document", "dossier",
             "pdf", "tout", "court", "slide", "slides",
         }
         raw_tokens = [t for t in norm_q.split() if len(t) >= 2 or t.isdigit()]
-        tokens = [t for t in raw_tokens if t not in _STOP] or raw_tokens
+        # Convert French number words when following chapitre/chap/ch/td/tp/partie
+        conv_tokens: list[str] = []
+        for idx_t, t in enumerate(raw_tokens):
+            if idx_t > 0 and raw_tokens[idx_t - 1] in ("chapitre", "chap", "ch", "td", "tp", "partie", "page") and t in _FR_NUMS:
+                conv_tokens.append(_FR_NUMS[t])
+            else:
+                conv_tokens.append(t)
+        tokens = [t for t in conv_tokens if t not in _STOP] or conv_tokens
 
-        # Build synonym groups for each meaningful token (e.g. "chapitre" + "2" -> matches ch02/chap2/chapitre 2)
+        # Check persistent local memory aliases for folder scope boost
+        if not folder:
+            try:
+                from tools.memory_store import resolve_alias
+
+                aliased = resolve_alias(query)
+                if aliased:
+                    ap = Path(os.path.expandvars(aliased)).expanduser()
+                    if ap.is_dir():
+                        folder = str(ap)
+            except Exception:
+                pass
+
+        # Build synonym groups for each meaningful token ("chapitre 2" or "ch2" -> ch02/chap2/chapitre 2)
         token_groups: list[tuple[str, ...]] = []
         i = 0
         while i < len(tokens):
@@ -729,6 +771,13 @@ class FastFileNavigator:
                 num2 = num.zfill(2)
                 token_groups.append((f"ch{num2}", f"ch{num}", f"chap{num2}", f"chap{num}", f"chapitre {num}", f"chap {num}"))
                 i += 2
+                continue
+            m_ch = re.fullmatch(r"(?:ch|chap|chapitre)(\d{1,2})", tok)
+            if m_ch:
+                num = str(int(m_ch.group(1)))
+                num2 = num.zfill(2)
+                token_groups.append((f"ch{num2}", f"ch{num}", f"chap{num2}", f"chap{num}", f"chapitre {num}", f"chap {num}"))
+                i += 1
                 continue
             if tok == "physique":
                 token_groups.append(("physique", "phys"))
@@ -825,6 +874,18 @@ class FastFileNavigator:
                     seen_paths.add(key)
                     candidates.append(item)
 
+        # Small tie-breaker boost (+4.5) for files recently opened in Windows Recent Items!
+        recent_stems: set[str] = set()
+        try:
+            appdata = os.environ.get("APPDATA", "")
+            rdir = Path(appdata) / "Microsoft" / "Windows" / "Recent" if appdata else None
+            if rdir and rdir.is_dir():
+                for ent in os.scandir(rdir):
+                    if ent.name.lower().endswith(".lnk"):
+                        recent_stems.add(ent.name[:-4].lower())
+        except Exception:
+            pass
+
         scored: list[tuple[float, IndexedEntry]] = []
         cleaned_q = " ".join(tokens)
         for item in candidates:
@@ -835,6 +896,8 @@ class FastFileNavigator:
                 cov = _group_coverage(item.norm_rel)
                 if cov >= 0.65:
                     score = max(score, round(60.0 + cov * 22.0, 1))
+            if not item.is_dir and (item.name.lower() in recent_stems or Path(item.name).stem.lower() in recent_stems):
+                score = round(min(105.0, score + 4.5), 1)
             if score >= 55.0:
                 scored.append((score, item))
 
@@ -942,12 +1005,19 @@ class FastFileNavigator:
         except Exception as exc:
             return {"ok": False, "error": str(exc), "path": str(path)}
 
-    def list_directory(self, path_or_shortcut: str = "desktop", limit: int = 30) -> dict[str, Any]:
+    def list_directory(self, path_or_shortcut: str = "desktop", limit: int = 25) -> dict[str, Any]:
+        # If target is an existing .zip archive, list its internal entries cleanly instead of failing or faking an ancestor!
+        raw_cand = Path(os.path.expandvars(path_or_shortcut)).expanduser() if path_or_shortcut else None
+        if raw_cand and raw_cand.is_file() and raw_cand.suffix.lower() == ".zip":
+            from tools.productivity import archive_action
+
+            return archive_action("list", archive_path=str(raw_cand))
+
         target = self.resolve_folder_path(path_or_shortcut)
         if not target or not target.is_dir():
-            return {"ok": False, "error": f"Dossier introuvable : '{path_or_shortcut}'."}
+            return {"ok": False, "verified": False, "error": f"Dossier introuvable : '{path_or_shortcut}'."}
 
-        items: list[dict[str, Any]] = []
+        items: list[tuple[bool, float, str]] = []
         try:
             with os.scandir(target) as it:
                 for entry in it:
@@ -958,29 +1028,18 @@ class FastFileNavigator:
                         mtime = entry.stat(follow_symlinks=False).st_mtime
                     except OSError:
                         continue
-                    items.append(
-                        {
-                            "name": entry.name,
-                            "path": entry.path,
-                            "kind": "folder" if is_dir else "file",
-                            "modified": _format_mtime(mtime),
-                            "_mtime": mtime,
-                            "_is_dir": is_dir,
-                        }
-                    )
+                    items.append((is_dir, mtime, entry.name + ("/" if is_dir else "")))
         except OSError as exc:
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "verified": False, "error": str(exc)}
 
-        items.sort(key=lambda x: (not x["_is_dir"], -x["_mtime"]))
-        trimmed = [
-            {k: v for k, v in item.items() if not k.startswith("_")}
-            for item in items[: max(1, min(int(limit), 60))]
-        ]
+        items.sort(key=lambda x: (not x[0], -x[1]))
+        cap = max(1, min(int(limit or 25), 50))
         return {
             "ok": True,
+            "verified": True,
             "folder": str(target),
             "total": len(items),
-            "items": trimmed,
+            "items": [name for _d, _m, name in items[:cap]],
         }
 
     def get_recent_files(self, limit: int = 10, file_type: str | None = None) -> dict[str, Any]:

@@ -29,6 +29,7 @@ from tools.win32_input import (
     enumerate_windows,
     focus_window_safe,
     get_foreground_window_info,
+    get_monitor_box_for_window,
     send_mouse_click,
 )
 
@@ -132,18 +133,13 @@ def _get_capture_box(
 
     with mss.MSS() as sct:
         virt = sct.monitors[0]
-        primary = sct.monitors[1] if len(sct.monitors) > 1 else virt
 
     v_left, v_top = int(virt["left"]), int(virt["top"])
     v_right, v_bottom = v_left + int(virt["width"]), v_top + int(virt["height"])
 
     if region == "full" or not target_hwnd:
-        box = {
-            "left": int(primary["left"]),
-            "top": int(primary["top"]),
-            "width": int(primary["width"]),
-            "height": int(primary["height"]),
-        }
+        # Multi-monitor aware: capture the monitor where the active window (or cursor) actually sits!
+        box = get_monitor_box_for_window(int(fg.get("hwnd") or 0), use_cursor=(not target_hwnd))
         return box, fg
 
     rect = wintypes.RECT()
@@ -155,12 +151,7 @@ def _get_capture_box(
         if (r - l) >= 80 and (b - t) >= 60:
             return {"left": l, "top": t, "width": r - l, "height": b - t}, fg
 
-    return {
-        "left": int(primary["left"]),
-        "top": int(primary["top"]),
-        "width": int(primary["width"]),
-        "height": int(primary["height"]),
-    }, fg
+    return get_monitor_box_for_window(target_hwnd), fg
 
 
 async def _recognize_bgra_async(eng: Any, bgra_bytes: bytes, width: int, height: int) -> list[dict[str, Any]]:

@@ -7,7 +7,9 @@ can NEVER hallucinate volume percentages, mute state, or brightness levels!
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from datetime import datetime
+import os
 import time
 from typing import Any, Iterator
 
@@ -303,9 +305,89 @@ def brightness_control(
         return {"ok": False, "verified": False, "error": f"Erreur contrôle luminosité: {exc}"}
 
 
+def _run_winrt_coro(coro: Any, timeout: float = 3.0) -> Any:
+    """Run a WinRT async coroutine safely on a dedicated MTA background thread (avoids COM STA clashes)."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _runner() -> Any:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_runner).result(timeout=timeout)
+
+
+def _smtc_media_action(act: str) -> dict[str, Any] | None:
+    """Native Windows 11 WinRT SMTC (now_playing + truly idempotent play/pause/next/previous/stop)."""
+    try:
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as MediaMgr,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlayStatus,
+        )
+
+        async def _do() -> dict[str, Any]:
+            mgr = await MediaMgr.request_async()
+            sess = mgr.get_current_session()
+            if sess is None:
+                return {"ok": False, "verified": False, "error": "Aucun lecteur média actif (Spotify, YouTube, VLC...)."}
+            pb = sess.get_playback_info()
+            status_map = {
+                int(PlayStatus.PLAYING): "playing",
+                int(PlayStatus.PAUSED): "paused",
+                int(PlayStatus.STOPPED): "stopped",
+                int(PlayStatus.CLOSED): "closed",
+            }
+            cur_state = status_map.get(int(pb.playback_status), "unknown") if pb else "unknown"
+            app_id = str(sess.source_app_user_model_id or "")
+
+            info_dict: dict[str, Any] = {"app": app_id, "playback_status": cur_state}
+            try:
+                props = await sess.try_get_media_properties_async()
+                if props:
+                    info_dict["title"] = str(props.title or "").strip()
+                    info_dict["artist"] = str(props.artist or "").strip()
+                    info_dict["album"] = str(props.album_title or "").strip()
+            except Exception:
+                pass
+
+            if act == "now_playing":
+                return {"ok": True, "verified": True, "action": "now_playing", **info_dict}
+
+            # Truly idempotent play / pause (never accidentally resumes paused audio!)
+            if act == "play":
+                if cur_state == "playing":
+                    return {"ok": True, "verified": True, "action": "play", "already_playing": True, **info_dict}
+                ok = bool(await sess.try_play_async())
+            elif act == "pause":
+                if cur_state == "paused":
+                    return {"ok": True, "verified": True, "action": "pause", "already_paused": True, **info_dict}
+                ok = bool(await sess.try_pause_async())
+            elif act in ("play_pause", "toggle_play_pause"):
+                ok = bool(await sess.try_toggle_play_pause_async())
+            elif act == "next":
+                ok = bool(await sess.try_skip_next_async())
+            elif act in ("previous", "prev"):
+                ok = bool(await sess.try_skip_previous_async())
+            elif act == "stop":
+                ok = bool(await sess.try_stop_async())
+            else:
+                return {"ok": False, "verified": False, "error": f"Action média inconnue : '{act}'"}
+
+            return {"ok": ok, "verified": ok, "action": act, **info_dict}
+
+        return _run_winrt_coro(_do(), timeout=3.0)
+    except Exception:
+        return None
+
+
 def media_control(action: str = "toggle_play_pause") -> dict[str, Any]:
-    """Control system media playback (Spotify, YouTube, VLC, etc.) via Win32 SendInput VK_MEDIA_*."""
+    """Native WinRT SMTC media controller (now_playing + idempotent play/pause/next/prev/stop) with VK fallback."""
     act = (action or "toggle_play_pause").strip().lower()
+    smtc = _smtc_media_action(act)
+    if smtc is not None:
+        if smtc.get("ok") or act == "now_playing":
+            return smtc
+
     vk_map = {
         "play_pause": VK_MEDIA_PLAY_PAUSE,
         "toggle_play_pause": VK_MEDIA_PLAY_PAUSE,
@@ -325,12 +407,81 @@ def media_control(action: str = "toggle_play_pause") -> dict[str, Any]:
         "ok": sent > 0,
         "verified": sent > 0,
         "action": act,
-        "note": (
-            "Commande média système envoyée."
-            if act not in ("play", "pause")
-            else "Touche Play/Pause envoyée au lecteur actif."
-        ),
     }
+
+
+def radio_control(kind: str = "bluetooth", action: str = "get") -> dict[str, Any]:
+    """Native Windows 11 WinRT Radio control for Bluetooth and Wi-Fi (get, on, off, toggle)."""
+    k = (kind or "bluetooth").strip().lower()
+    act = (action or "get").strip().lower()
+    try:
+        from winrt.windows.devices.radios import Radio, RadioAccessStatus, RadioKind, RadioState
+
+        target_kind = RadioKind.WI_FI if k in ("wifi", "wi-fi", "wi_fi") else RadioKind.BLUETOOTH
+
+        async def _do() -> dict[str, Any]:
+            access = await Radio.request_access_async()
+            if access != RadioAccessStatus.ALLOWED:
+                return {"ok": False, "verified": False, "error": f"Accès WinRT Radio refusé ({access})."}
+            radios = await Radio.get_radios_async()
+            matched = [r for r in radios if r.kind == target_kind]
+            if not matched:
+                return {"ok": False, "verified": False, "error": f"Aucune radio {k} détectée."}
+            radio = matched[0]
+            state_before = "on" if radio.state == RadioState.ON else "off"
+            if act == "get":
+                return {"ok": True, "verified": True, "radio": k, "name": radio.name, "state": state_before}
+            want_on = (state_before == "off") if act == "toggle" else (act in ("on", "enable", "activer"))
+            target_state = RadioState.ON if want_on else RadioState.OFF
+            res = await radio.set_state_async(target_state)
+            state_after = "on" if radio.state == RadioState.ON else "off"
+            ok = res == RadioAccessStatus.ALLOWED and state_after == ("on" if want_on else "off")
+            return {
+                "ok": ok,
+                "verified": ok,
+                "radio": k,
+                "state_before": state_before,
+                "state_after": state_after,
+            }
+
+        return _run_winrt_coro(_do(), timeout=4.0)
+    except Exception as exc:
+        return {"ok": False, "verified": False, "error": f"Erreur radio {k}: {exc}"}
+
+
+def theme_control(mode: str = "get") -> dict[str, Any]:
+    """Read or switch Windows 11 Dark / Light mode via HKCU Personalize registry + WM_SETTINGCHANGE."""
+    if os.name != "nt":
+        return {"ok": False, "verified": False, "error": "Windows uniquement."}
+    import winreg
+
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+    m = (mode or "get").strip().lower()
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            cur_val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            cur_theme = "light" if int(cur_val) == 1 else "dark"
+            if m == "get":
+                return {"ok": True, "verified": True, "theme": cur_theme}
+            if m == "toggle":
+                new_light = 0 if cur_theme == "light" else 1
+            elif m in ("dark", "sombre"):
+                new_light = 0
+            elif m in ("light", "clair"):
+                new_light = 1
+            else:
+                return {"ok": False, "verified": False, "error": f"Mode thème inconnu : '{mode}'"}
+            winreg.SetValueEx(k, "AppsUseLightTheme", 0, winreg.REG_DWORD, new_light)
+            winreg.SetValueEx(k, "SystemUsesLightTheme", 0, winreg.REG_DWORD, new_light)
+        try:
+            # Broadcast WM_SETTINGCHANGE so Explorer & apps repaint immediately
+            ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ImmersiveColorSet", 0x0002, 1000, None)
+        except Exception:
+            pass
+        new_theme = "light" if new_light == 1 else "dark"
+        return {"ok": True, "verified": True, "theme_before": cur_theme, "theme_after": new_theme}
+    except Exception as exc:
+        return {"ok": False, "verified": False, "error": f"Erreur thème Windows : {exc}"}
 
 
 def system_status(info: str = "overview") -> dict[str, Any]:

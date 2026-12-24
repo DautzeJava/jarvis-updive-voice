@@ -208,9 +208,25 @@ def _resolve_target_window(window_title: str | None = None, hwnd: int | None = N
             return info
     if window_title:
         needle = normalize_text(window_title)
-        for w in enumerate_windows(include_minimized=True):
+        wins = enumerate_windows(include_minimized=True)
+        for w in wins:
             if needle in normalize_text(w["title"]) or needle in w["process"].lower():
                 return w
+        # Fuzzy fallback (handles Opera tab title changing right after a click!)
+        best: tuple[float, dict[str, Any]] | None = None
+        for w in wins:
+            sc = max(
+                fuzz.partial_ratio(needle, normalize_text(w["title"])),
+                fuzz.WRatio(needle, normalize_text(w["process"].replace(".exe", ""))),
+            )
+            if sc >= 74.0 and (best is None or sc > best[0]):
+                best = (sc, w)
+        if best is not None:
+            return best[1]
+        # Last fallback: if active foreground window is a browser and title contained 'opera'/'chrome'/'edge'
+        fg = get_foreground_window_info()
+        if fg.get("hwnd") and any(b in needle for b in ("opera", "chrome", "edge", "firefox")):
+            return fg
         return None
     fg = get_foreground_window_info()
     return fg if fg.get("hwnd") else None
@@ -704,14 +720,21 @@ def click_ui_element(
             extra_state: dict[str, Any] = {}
             thumb_before = None
 
-            if act in ("invoke", "click"):
+            if act in ("invoke", "click", "select"):
                 inv = sess.get_pattern(el, uia.UIA_InvokePatternId)
                 sel = sess.get_pattern(el, uia.UIA_SelectionItemPatternId)
                 tog = sess.get_pattern(el, uia.UIA_TogglePatternId)
                 exp = sess.get_pattern(el, uia.UIA_ExpandCollapsePatternId)
                 leg = sess.get_pattern(el, uia.UIA_LegacyIAccessiblePatternId)
 
-                if inv is not None:
+                if act == "select" and sel is not None:
+                    sel.Select()
+                    method = "uia_select"
+                    try:
+                        extra_state["selected_after"] = bool(sel.CurrentIsSelected)
+                    except Exception:
+                        pass
+                elif inv is not None:
                     inv.Invoke()
                     method = "uia_invoke"
                 elif sel is not None:
@@ -738,6 +761,7 @@ def click_ui_element(
                     method = "uia_expand_collapse"
                 elif leg is not None:
                     try:
+                        thumb_before = capture_window_thumbnail_gray(hwnd)
                         leg.DoDefaultAction()
                         method = "uia_legacy_default_action"
                     except Exception:
@@ -796,7 +820,7 @@ def click_ui_element(
             **extra_state,
         }
 
-    time.sleep(0.10)
+    time.sleep(0.22 if method == "uia_legacy_default_action" else 0.12)
     fg_after = get_foreground_window_info()
     win_changed = (
         fg_after.get("hwnd") != fg_before.get("hwnd")

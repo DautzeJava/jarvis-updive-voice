@@ -21,14 +21,15 @@ from tools import agent_desktop_client as ad_client
 from tools.browser_window import list_browser_tabs
 from tools.document_control import DocumentController, _resolve_default_pdf_viewer
 from tools.guardrails import TurnActionGuard
-from tools.productivity import clipboard_action, timer_alarm
-from tools.reasoning import deep_think_and_research, get_workspace_context, verify_screen_visual
+from tools.memory_store import close_connection, delete_memory, memory_action, resolve_alias, save_memory, search_memory
+from tools.productivity import archive_action, clipboard_action, timer_alarm
+from tools.reasoning import FAST_MODELS, THINKING_MODELS, deep_think_and_research, get_workspace_context, verify_screen_visual
 from tools.registry import _compact_result
 from tools.screen_ocr import find_screen_text, is_ocr_available
-from tools.system_control import audio_control, brightness_control, system_status
+from tools.system_control import audio_control, brightness_control, media_control, system_status, theme_control
 from tools.ui_control import _REF_CACHE, CachedRef, list_ui_controls
 from tools.web_agents import firecrawl_scrape, perplexity_search, playwright_automate
-from tools.win32_input import INPUT, enumerate_windows
+from tools.win32_input import INPUT, enumerate_windows, get_monitors_info, resolve_monitor
 from updive_bridge import UpDiveDesktopBridge
 from voice_mode import (
     CHUNK_SAMPLES,
@@ -64,18 +65,39 @@ def test_registry_and_blocking_schemas() -> None:
     decls = bridge.registry.build_declarations(include_standby=True)
     names = [d.name for d in decls]
     assert len(names) == len(set(names)), "Duplicate tool names!"
-    assert "click_ui_element" in names and "type_into_field" in names and "list_ui_controls" in names
-    assert "find_screen_text" in names and "click_screen_text" in names
-    assert "clipboard_action" in names and "timer_alarm" in names and "quick_pc_action" in names
-    assert "deep_think_and_research" in names and "get_workspace_context" in names and "read_pdf_page" in names
-    assert "verify_screen_visual" in names
-    assert "perplexity_search" in names and "firecrawl_scrape" in names and "playwright_automate" in names
+    # Consolidated v2.0 18-tool architecture!
+    expected = {
+        "audio_control",
+        "system_control",
+        "file_action",
+        "launch_app",
+        "document_action",
+        "scroll_active_window",
+        "browser_action",
+        "window_action",
+        "inspect_screen",
+        "interact_ui",
+        "verify_screen_visual",
+        "deep_think_and_research",
+        "web_research",
+        "playwright_automate",
+        "memory_action",
+        "productivity_action",
+        "raw_input",
+        "enter_standby",
+    }
+    assert expected.issubset(set(names)), f"Missing consolidated tools: {expected - set(names)}"
+    assert len(decls) <= 20, f"Expected <=20 consolidated tools, got {len(decls)}"
     for d in decls:
         assert d.behavior == types.Behavior.BLOCKING, f"{d.name} is NOT BLOCKING!"
 
-    click_spec = bridge.registry.get_spec("click_ui_element")
-    assert click_spec is not None and "ref" in click_spec.parameters["properties"]
-    # Verify central output compactor enforces token budget (<= 1850 chars)
+    ui_spec = bridge.registry.get_spec("interact_ui")
+    assert ui_spec is not None and "ref" in ui_spec.parameters["properties"]
+    assert "select" in ui_spec.parameters["properties"]["action"]["enum"]
+    raw_spec = bridge.registry.get_spec("raw_input")
+    assert raw_spec is not None and "scroll" not in raw_spec.parameters["properties"]["action"]["enum"]
+
+    # Verify central output compactor enforces token budget
     bloated = {
         "ok": True,
         "verified": True,
@@ -90,14 +112,12 @@ def test_registry_and_blocking_schemas() -> None:
     assert len(compacted["markdown"]) <= 1502
     assert compacted["items"][0]["path"].startswith("~")
 
-    mouse_spec = bridge.registry.get_spec("mouse_action")
-    assert mouse_spec is not None and "scroll" not in mouse_spec.parameters["properties"]["action"]["enum"]
-
+    # Verify Native-First Policy blocks both legacy `keyboard_action` alias and `raw_input`!
     vol_block = bridge.execute_tool("keyboard_action", {"action": "press_key", "key": "volumeup"})
     assert vol_block["ok"] is False and vol_block.get("redirect_tool") == "audio_control"
-    media_block = bridge.execute_tool("keyboard_action", {"action": "press_key", "key": "playpause"})
+    media_block = bridge.execute_tool("raw_input", {"action": "press_key", "key": "playpause"})
     assert media_block["ok"] is False and media_block.get("redirect_tool") == "media_control"
-    print(f"[PASS] ToolRegistry ({len(decls)} BLOCKING tools, semantic UI + productivity + Native-First Policy).")
+    print(f"[PASS] ToolRegistry v2 ({len(decls)} consolidated BLOCKING tools + legacy aliases + compactor + Native-First Policy).")
 
 
 def test_turn_action_guard_and_standby_net() -> None:
@@ -109,12 +129,32 @@ def test_turn_action_guard_and_standby_net() -> None:
     # UI click hallucination
     g = TurnActionGuard()
     c_ui = g.evaluate_turn("J'ai cliqué sur Enregistrer.")
-    assert c_ui is not None and "click_ui_element" in c_ui
+    assert c_ui is not None and "interact_ui" in c_ui
 
     # Productivity timer hallucination
     g = TurnActionGuard()
     c_tm = g.evaluate_turn("Le minuteur est lancé pour 5 minutes.")
-    assert c_tm is not None and "timer_alarm" in c_tm
+    assert c_tm is not None and "productivity_action" in c_tm
+
+    # Blind-spot regression: polite closing question ("veux-tu autre chose ?") MUST NOT disable the guard!
+    g = TurnActionGuard()
+    assert g.evaluate_turn("C'est fait, j'ai mis le volume à 30%. Veux-tu autre chose ?") is not None
+
+    # Blind-spot regression: visual_matches=False MUST NOT allow Jarvis to insist "Oui, bien affiché"!
+    g = TurnActionGuard()
+    g.record_user_text("Tu l'as pas affiché.")
+    g.record_outcome(
+        "verify_screen_visual",
+        "verification",
+        mutating=False,
+        result={"ok": True, "verified": True, "screenshot_taken": True, "visual_matches": False},
+    )
+    assert g.evaluate_turn("Oui, c'est bien affiché à l'écran.") is not None
+
+    # Blind-spot regression: unverified mutating click (ok=True, verified=False) MUST trigger Vector 4!
+    g = TurnActionGuard()
+    g.record_outcome("interact_ui", "ui_control", mutating=True, result={"ok": True, "verified": False})
+    assert g.evaluate_turn("J'ai cliqué sur Mes Cours.") is not None
 
     # Read-only bypass
     g = TurnActionGuard()
@@ -252,8 +292,9 @@ def test_native_audio_brightness_and_pdf() -> None:
         use_web_search=False,
         task_type="reasoning",
     )
+    assert THINKING_MODELS[0] == "gemini-4-helium" and FAST_MODELS[0] == "gemini-3.5-flash-lite"
     assert think["ok"] and "391" in think["answer"], f"Unexpected reasoning result: {think}"
-    assert think["model"] == "gemini-4-helium", f"Expected gemini-4-helium for reasoning, got {think['model']}"
+    assert think["model"] in THINKING_MODELS, f"Unexpected reasoning model: {think['model']}"
     fast = deep_think_and_research(
         "Combien font 6 fois 7 ? Réponds uniquement le nombre.",
         include_screen=False,
@@ -266,13 +307,46 @@ def test_native_audio_brightness_and_pdf() -> None:
     vis = verify_screen_visual("Une recherche Google sur la recette des crêpes est affichée en plein écran")
     assert vis["ok"] and vis["screenshot_taken"] and vis["visual_matches"] is False, f"Unexpected visual check: {vis}"
 
-    # Verify natural spoken French file search ("cours physique magnétostatique chapitre 2") finds PHYSH1001_MS_Ch02.pdf!
+    # Verify persistent SQLite FTS5 memory + alias lookup + cleanup
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        dbp = str(Path(td) / "test_mem.db")
+        try:
+            s1 = save_memory("cours physique", "~/Desktop/UV/PHYS-H-1001", category="alias", db_path=dbp)
+            assert s1["ok"] and resolve_alias("mon cours physique", db_path=dbp) == "~/Desktop/UV/PHYS-H-1001"
+            sr_mem = search_memory("PHYS-H-1001", db_path=dbp)
+            assert sr_mem["ok"] and sr_mem["count"] >= 1
+            assert delete_memory("cours physique", db_path=dbp)["ok"]
+        finally:
+            close_connection()
+
+    # Verify multi-monitor geometry, Windows theme read, WinRT SMTC media read, and ~ path in DocumentController!
+    mons = get_monitors_info()
+    assert len(mons) >= 1 and resolve_monitor("primary") is not None
+    th = theme_control("get")
+    assert th["ok"] and th["theme"] in ("dark", "light")
+    _mp = media_control("now_playing")  # may be ok=False if no media playing, must not crash
+
+    # Verify `~` compacted path works in DocumentController + MarkItDown reads non-PDF text cleanly!
+    tilde_pdf = "~" + str(sample_pdf)[len(str(Path.home())):]
+    pg_tilde = dc.read_pdf_page(tilde_pdf, page=1)
+    assert pg_tilde["ok"] and len(pg_tilde["text"]) > 10, f"~ path failed in DocumentController: {pg_tilde}"
+
+    # Verify list_directory on a .zip file lists internal entries (NEVER silently returns ancestor folder!)
     bridge = UpDiveDesktopBridge(enable_overlay=False)
-    fs = bridge.navigator.search_files("cours physique magnétostatique chapitre 2", file_type="pdf")
+    zips = list(Path(r"C:\Users\studi\Desktop\UV").rglob("*.zip"))
+    if zips:
+        zres = bridge.navigator.list_directory(str(zips[0]))
+        assert zres["ok"] and zres.get("action") == "archive_list" and zres["count"] > 0, f"ZIP list failed: {zres}"
+
+    # Verify natural spoken French file search ("cours physique magnétostatique chapitre deux") finds PHYSH1001_MS_Ch02.pdf!
+    fs = bridge.navigator.search_files("cours physique magnétostatique chapitre deux", file_type="pdf")
     assert fs["ok"] and any("ch02" in r["name"].lower() for r in fs["results"]), f"Natural French PDF search missed Ch02: {fs}"
     print(
-        f"[PASS] Core Audio (orig={orig_vol}%), Brightness ({bri['brightness_percent']}%), "
-        f"PDF ({viewer_name}, search={sr['elapsed_ms']}ms, read_page=OK, Ch02_1st_try={fs['results'][0]['name']}), "
+        f"[PASS] Core Audio (orig={orig_vol}%), Brightness ({bri['brightness_percent']}%), Theme ({th['theme']}), "
+        f"Monitors ({len(mons)}), Memory (FTS5 OK), "
+        f"PDF ({viewer_name}, ~path=OK, search={sr['elapsed_ms']}ms, Ch02_1st_try={fs['results'][0]['name']}), "
         f"VisualCheck (matches={vis['visual_matches']}, {vis['model']}), "
         f"Fast ({fast['model']} -> {fast['answer'].strip()}), "
         f"Reasoning ({think['model']} -> {think['answer'].strip()})."

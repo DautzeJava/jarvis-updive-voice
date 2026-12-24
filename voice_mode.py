@@ -159,6 +159,8 @@ class JarvisLiveAssistant:
         self._is_speaking = False
         self._mute_mic_until: float = 0.0
         self._speaker_rms: float = 0.0
+        self._last_voice_sent_at: float = 0.0
+        self._tool_running: bool = False
         self._lp_zi = np.zeros(1, dtype=np.float32)  # C-level 1-pole warmth filter state
 
         self._wake_event = threading.Event()
@@ -173,10 +175,11 @@ class JarvisLiveAssistant:
         self._register_hotkeys()
 
     def _extend_mic_mute(self, seconds: float) -> None:
-        """Extend mic mute deadline monotonically (never shortens an existing longer cooldown)."""
+        """Extend mic mute deadline monotonically under _audio_lock."""
         target = time.monotonic() + max(0.0, seconds)
-        if target > self._mute_mic_until:
-            self._mute_mic_until = target
+        with self._audio_lock:
+            if target > self._mute_mic_until:
+                self._mute_mic_until = target
 
     def _load_wake_word_model(self) -> None:
         import openwakeword
@@ -187,10 +190,16 @@ class JarvisLiveAssistant:
             f"Silero VAD={self.vad_threshold:.2f}, patience={self.wake_patience})...",
             flush=True,
         )
-        try:
-            openwakeword.utils.download_models(model_names=[self.wake_word])
-        except TypeError:
-            openwakeword.utils.download_models()
+        # Skip slow network download check when the ONNX model already exists locally!
+        oww_pkg_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
+        has_local = Path(self.wake_word).is_file() or any(
+            oww_pkg_dir.glob(f"{self.wake_word}*.onnx")
+        )
+        if not has_local:
+            try:
+                openwakeword.utils.download_models(model_names=[self.wake_word])
+            except TypeError:
+                openwakeword.utils.download_models()
 
         kwargs: dict[str, Any] = {
             "wakeword_models": [self.wake_word],
@@ -285,22 +294,42 @@ class JarvisLiveAssistant:
             live_q = self._live_audio_queue
 
         if live and loop is not None and live_q is not None:
-            if self.enable_echo_gate and (self._is_speaking or now < self._mute_mic_until):
-                mic_rms = float(np.sqrt(np.mean(mono.astype(np.float32) ** 2)))
-                barge_threshold = max(2800.0, self._speaker_rms * 3.2)
+            mic_rms = float(np.sqrt(np.mean(mono.astype(np.float32) ** 2)))
+            with self._audio_lock:
+                is_spk = self._is_speaking
+                mute_until = self._mute_mic_until
+                spk_rms = self._speaker_rms
+                last_voice = self._last_voice_sent_at
+                tool_busy = self._tool_running
+
+            if self.enable_echo_gate and (is_spk or now < mute_until):
+                barge_threshold = max(1800.0, spk_rms * 2.5)
                 if mic_rms < barge_threshold:
-                    pcm_bytes = bytes(len(mono) * 2)
-                else:
-                    pcm_bytes = mono.tobytes()
-            else:
+                    # Drop echo frames instead of burning audio tokens on dead silence!
+                    return
+                with self._audio_lock:
+                    self._last_voice_sent_at = now
                 pcm_bytes = mono.tobytes()
+            else:
+                # Live RMS silence gate: stream speech + 800ms hang-time tail (ensures 350ms server VAD closes cleanly),
+                # skip endless dead-silence PCM during idle or long blocking tool calls (-50% to -70% audio tokens!).
+                speech_floor = max(float(self.min_speech_rms), 90.0)
+                if mic_rms >= speech_floor:
+                    with self._audio_lock:
+                        self._last_voice_sent_at = now
+                    pcm_bytes = mono.tobytes()
+                elif not tool_busy and (now - last_voice) <= 0.80:
+                    pcm_bytes = mono.tobytes()
+                else:
+                    return
             try:
                 loop.call_soon_threadsafe(self._enqueue_live_chunk, live_q, pcm_bytes)
             except Exception:
                 pass
         else:
-            if now < self._mute_mic_until:
-                return
+            with self._audio_lock:
+                if now < self._mute_mic_until:
+                    return
             try:
                 self._standby_queue.put_nowait(mono)
             except queue.Full:
@@ -328,12 +357,16 @@ class JarvisLiveAssistant:
                 chunk = bytes(self._out_buf) + bytes(needed - len(self._out_buf))
                 self._out_buf.clear()
                 self._is_speaking = True
-                self._extend_mic_mute(0.18)
+                target = time.monotonic() + 0.18
+                if target > self._mute_mic_until:
+                    self._mute_mic_until = target
             else:
                 if self._is_speaking:
                     self._is_speaking = False
                     self._speaker_rms = 0.0
-                    self._extend_mic_mute(0.18)
+                    target = time.monotonic() + 0.18
+                    if target > self._mute_mic_until:
+                        self._mute_mic_until = target
 
         if chunk is not None:
             raw = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
@@ -343,57 +376,58 @@ class JarvisLiveAssistant:
             filtered = filtered * 0.90
             samples = np.clip(filtered, -32768.0, 32767.0).astype(np.int16)
             outdata[:] = samples.reshape(-1, 1)
-            self._speaker_rms = float(np.sqrt(np.mean(filtered * filtered)))
+            rms_val = float(np.sqrt(np.mean(filtered * filtered)))
+            with self._audio_lock:
+                self._speaker_rms = rms_val
         else:
             self._lp_zi.fill(0.0)
             outdata.fill(0)
 
     def _build_system_instruction(self) -> str:
-        screen_info = self.desktop.engine.get_screen_info()
-        monitors = screen_info.get("monitors", [])
-        primary = (
-            monitors[1]
-            if len(monitors) > 1
-            else (monitors[0] if monitors else {"width": 1920, "height": 1080, "left": 0, "top": 0})
-        )
-        engine_label = "UpDive Desktop Engine" if self.desktop.using_updive else "Windows Desktop Engine"
+        from tools.memory_store import get_prompt_summary
+        from tools.win32_input import get_monitors_info
+
+        mons = get_monitors_info()
+        mon_desc = ", ".join(f"#{m['index']}({m['label']},{m['width']}x{m['height']})" for m in mons) or "1920x1080"
+        mem_summary = get_prompt_summary(max_items=6, max_chars=360)
+        mem_line = f"\nMÉMOIRE UTILISATEUR : {mem_summary}" if mem_summary else ""
+        engine_label = "UpDive" if self.desktop.using_updive else "Windows"
         standby_rule = (
-            "- Tu es en mode Always-Live permanent : ne te mets pas en veille."
+            "- Mode Always-Live permanent."
             if self.always_live
-            else "- Si l'utilisateur dit 'au revoir', 'bye', 'mets-toi en veille', 'dors' ou 'pause', dis un bref au revoir SANS prononcer ton nom et appelle TOUJOURS enter_standby."
+            else "- Si l'utilisateur dit 'au revoir', 'bye', 'mets-toi en veille', 'dors' ou 'pause', dis un bref au revoir SANS prononcer ton nom et appelle enter_standby."
         )
         confirm_rule = (
-            "- Demande TOUJOURS confirmation orale avant toute action irréversible (supprimer, envoyer un mail/message, acheter, sécurité)."
+            "- Demande confirmation orale avant toute action irréversible (supprimer, envoyer mail/message, acheter, sécurité)."
             if self.confirm_destructive
             else "- Agis rapidement et prudemment sur demande."
         )
         if not self.enable_pc_control:
             return (
-                "Tu es Jarvis, un assistant vocal français concis et naturel (1 à 2 phrases courtes à l'oral). "
-                "Le contrôle PC est désactivé dans les paramètres : ne prétends jamais exécuter d'action sur le PC.\n"
-                f"{standby_rule}"
+                "Tu es Jarvis, assistant vocal français concis et posé (1 à 2 phrases courtes). "
+                "Contrôle PC désactivé.\n"
+                f"{standby_rule}{mem_line}"
             )
         vision_note = (
-            f"Écran {primary['width']}x{primary['height']} (vidéo basse résolution active)."
+            f"Écrans: {mon_desc} (vidéo basse résolution active)."
             if self.enable_screen
             else (
-                f"Écran {primary['width']}x{primary['height']} (flux vidéo coupé : utilise find_screen_text pour lire l'écran en 0 token vidéo, "
-                "ou deep_think_and_research(include_screen=True) pour images/graphiques)."
+                f"Écrans: {mon_desc} (flux vidéo coupé : utilise inspect_screen(mode='ocr') pour lire l'écran en 0 token vidéo, "
+                "ou verify_screen_visual / deep_think_and_research(include_screen=True) pour voir l'écran actif)."
             )
         )
         return (
             f"Tu es Jarvis, assistant vocal Windows calme, posé, concis et 100% honnête ({engine_label}). {vision_note}\n"
             "STYLE : ton posé, sobre, 1 phrase courte (12-18 mots max) sauf demande détaillée.\n"
-            "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir exécutée et reçu ok=true. "
-            "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name). "
-            "Si ok=false, ambiguous=true ou verified=false, dis-le sobrement.\n"
-            "VÉRIFICATION VISUELLE OBLIGATOIRE : si l'utilisateur doute, te contredit ou demande si quelque chose est bien affiché/ouvert/à la page N "
-            "('tu l'as pas affiché', 'tu y es pas', 'tu hallucines', 't'es sûr ?'), ne réponds JAMAIS 'si' ou 'oui' de mémoire et ne te fie pas au seul OCR : "
-            "appelle D'ABORD verify_screen_visual(expectation=...) pour prendre une vraie capture d'écran et vérifier visuellement.\n"
-            "RÈGLES CLÉS : préfère list_ui_controls(@eN)+click_ui_element(ref/name) ou click_screen_text (OCR local 0 token) avant mouse_action ; "
-            "jamais keyboard_action pour volume/médias/scroll/onglets/PDF ; perplexity_search pour le web ; deep_think_and_research pour réflexion/analyse.\n"
+            "ANTI-HALLUCINATION : n'affirme JAMAIS une action sans l'avoir exécutée et reçu ok=true & verified=true. "
+            "Annonce les valeurs exactes retournées (volume_after, brightness_after, page_opened, tab_selected, matched_name).\n"
+            "VÉRIFICATION VISUELLE OBLIGATOIRE : si l'utilisateur doute ou contredit ('tu l'as pas affiché', 'tu y es pas', 'tu hallucines', 't'es sûr ?'), "
+            "ne réponds JAMAIS 'oui/si' de mémoire ni sur le seul OCR : appelle D'ABORD verify_screen_visual(expectation=...).\n"
+            "EFFICACITÉ : ouvre directement en 1 coup via file_action(action='open', query_or_path=..., page=N) sans multiplier les recherches ; "
+            "utilise memory_action(action='save') dès que l'utilisateur dit 'souviens-toi' ou 'note que' ; "
+            "utilise window_action(..., monitor='left'/'right'/'top'/'primary') sur multi-écran.\n"
             f"{confirm_rule}\n"
-            f"{standby_rule}"
+            f"{standby_rule}{mem_line}"
         )
 
     async def _send_fresh_screen_frame(self, session: Any) -> None:
@@ -433,10 +467,11 @@ class JarvisLiveAssistant:
             self._live_audio_queue = live_queue
             self._in_live_mode = True
 
-        # Pre-cache static system_prompt and tool declarations across wake cycles (saves thread hop + screen probe!)
-        if not hasattr(self, "_cached_system_prompt"):
-            self._cached_system_prompt = await asyncio.to_thread(self._build_system_instruction)
-        system_prompt = self._cached_system_prompt
+        # Refresh system prompt on wake (picks up newly saved persistent memories & monitor layout in <5ms!)
+        system_prompt = await asyncio.to_thread(self._build_system_instruction)
+        with self._audio_lock:
+            self._last_voice_sent_at = time.monotonic()
+            self._tool_running = False
 
         if not hasattr(self, "_cached_decls"):
             if self.enable_pc_control:
@@ -622,6 +657,9 @@ class JarvisLiveAssistant:
         current_speaker: str | None = None
         turn_output_text: list[str] = []
         turn_user_text: list[str] = []
+        turn_tool_calls: int = 0
+        seen_turn_calls: set[str] = set()
+        active_tool_tasks: set[asyncio.Task[Any]] = set()
 
         def _print_stream(speaker: str, delta: str) -> None:
             nonlocal current_speaker
@@ -634,61 +672,92 @@ class JarvisLiveAssistant:
                 print(delta, end="", flush=True)
 
         async def _execute_tool_batch(function_calls: list[Any]) -> None:
-            nonlocal pending_standby
+            nonlocal pending_standby, turn_tool_calls
             async with tool_lock:
                 responses: list[types.FunctionResponse] = []
                 needs_post_frame = False
-                for fc in function_calls:
-                    fc_id = getattr(fc, "id", None)
-                    if fc_id and fc_id in cancelled_ids:
-                        cancelled_ids.discard(fc_id)
-                        continue
-                    name = fc.name
-                    args = dict(fc.args or {})
-                    if current_speaker is not None:
-                        print("", flush=True)
-                    print(f"[PC API] {name}({args})", flush=True)
+                with self._audio_lock:
+                    self._tool_running = True
+                try:
+                    for fc in function_calls:
+                        fc_id = getattr(fc, "id", None)
+                        if fc_id and fc_id in cancelled_ids:
+                            cancelled_ids.discard(fc_id)
+                            continue
+                        name = fc.name
+                        args = dict(fc.args or {})
+                        call_sig = f"{name}:{sorted(args.items())}"
+                        if current_speaker is not None:
+                            print("", flush=True)
+                        print(f"[PC API] {name}({args})", flush=True)
 
-                    if name == "enter_standby":
-                        if self.always_live:
+                        # Circuit-breaker: prevent 15-tool 250k-token runaway retry spirals in one turn!
+                        turn_tool_calls += 1
+                        if call_sig in seen_turn_calls and name != "enter_standby":
                             result: dict[str, Any] = {
                                 "ok": False,
                                 "verified": False,
-                                "error": "Mode Always-Live actif : la mise en veille est désactivée.",
+                                "error": "Appel identique déjà exécuté dans ce tour : n'insiste pas en boucle, change d'approche ou réponds à l'utilisateur.",
                             }
+                        elif turn_tool_calls > 7 and name not in ("enter_standby", "verify_screen_visual"):
+                            result = {
+                                "ok": False,
+                                "verified": False,
+                                "error": "Limite de 7 outils atteinte sur ce tour : résume honnêtement la situation à l'utilisateur.",
+                            }
+                        elif name == "enter_standby":
+                            if self.always_live:
+                                result = {
+                                    "ok": False,
+                                    "verified": False,
+                                    "error": "Mode Always-Live actif : la mise en veille est désactivée.",
+                                }
+                            else:
+                                result = {"ok": True, "verified": True, "status": "entering_standby"}
+                                pending_standby = True
+                            guard.record_outcome("enter_standby", "session", True, result)
                         else:
-                            result = {"ok": True, "verified": True, "status": "entering_standby"}
-                            pending_standby = True
-                        guard.record_outcome("enter_standby", "session", True, result)
-                    else:
-                        spec = self.desktop.registry.get_spec(name)
-                        result = await asyncio.to_thread(self.desktop.execute_tool, name, args)
-                        if spec is not None:
-                            is_mut = spec.is_mutating_call(args)
-                            guard.record_outcome(name, spec.domain, is_mut, result)
-                            if spec.needs_post_frame and is_mut:
-                                needs_post_frame = True
-                        else:
-                            guard.record_outcome(name, "unknown", False, result)
+                            seen_turn_calls.add(call_sig)
+                            self.desktop.clear_stop()
+                            spec = self.desktop.registry.get_spec(name)
+                            result = await asyncio.to_thread(self.desktop.execute_tool, name, args)
 
-                    summary = f"ok={result.get('ok')}, verified={result.get('verified')}"
-                    for key in ("volume_after", "brightness_after", "page_opened", "page_after", "matched_name", "method", "window_delta_pct", "error"):
-                        if result.get(key) is not None:
-                            summary += f", {key}={result.get(key)}"
-                    print(f"[PC API Result] {name} -> {summary}", flush=True)
+                            # CRITICAL: Re-check cancellation AFTER worker thread finishes!
+                            if fc_id and fc_id in cancelled_ids:
+                                cancelled_ids.discard(fc_id)
+                                print(f"[PC API] Résultat ignoré car annulé : {name}", flush=True)
+                                continue
 
-                    responses.append(
-                        types.FunctionResponse(
-                            name=name,
-                            id=fc_id,
-                            response={"result": result},
+                            if spec is not None:
+                                is_mut = spec.is_mutating_call(args)
+                                guard.record_outcome(name, spec.domain, is_mut, result)
+                                if spec.needs_post_frame and is_mut:
+                                    needs_post_frame = True
+                            else:
+                                guard.record_outcome(name, "unknown", False, result)
+
+                        summary = f"ok={result.get('ok')}, verified={result.get('verified')}"
+                        for key in ("volume_after", "brightness_after", "page_opened", "page_after", "matched_name", "method", "visual_matches", "error"):
+                            if result.get(key) is not None:
+                                summary += f", {key}={result.get(key)}"
+                        print(f"[PC API Result] {name} -> {summary}", flush=True)
+
+                        responses.append(
+                            types.FunctionResponse(
+                                name=name,
+                                id=fc_id,
+                                response={"result": result},
+                            )
                         )
-                    )
+                finally:
+                    with self._audio_lock:
+                        self._tool_running = False
+                        self._last_voice_sent_at = time.monotonic()
 
-                if responses:
+                if responses and not session_done.is_set():
                     await session.send_tool_response(function_responses=responses)
 
-                if needs_post_frame and self.enable_screen:
+                if needs_post_frame and self.enable_screen and not session_done.is_set():
                     asyncio.create_task(self._send_fresh_screen_frame(session))
 
         while not self._shutdown_event.is_set() and not self._standby_requested.is_set():
@@ -725,6 +794,9 @@ class JarvisLiveAssistant:
                             current_speaker = None
                         print("[Live] (Interrompu)", flush=True)
                         turn_output_text.clear()
+                        turn_user_text.clear()
+                        turn_tool_calls = 0
+                        seen_turn_calls.clear()
                         guard.reset()
 
                     in_tx = getattr(content, "input_transcription", None)
@@ -734,6 +806,8 @@ class JarvisLiveAssistant:
                             guard.reset()
                             turn_output_text.clear()
                             turn_user_text.clear()
+                            turn_tool_calls = 0
+                            seen_turn_calls.clear()
                         turn_user_text.append(in_tx.text)
                         guard.record_user_text("".join(turn_user_text))
                         _print_stream("Toi", in_tx.text)
@@ -768,6 +842,7 @@ class JarvisLiveAssistant:
                             correction = guard.evaluate_turn(full_spoken)
                             if correction:
                                 print(f"[GUARD] {correction}", flush=True)
+                                turn_user_text.clear()
                                 await session.send_client_content(
                                     turns=types.Content(
                                         role="user",
@@ -778,6 +853,8 @@ class JarvisLiveAssistant:
                             else:
                                 guard.reset()
                                 turn_user_text.clear()
+                                turn_tool_calls = 0
+                                seen_turn_calls.clear()
 
                         if pending_standby:
                             deadline = time.monotonic() + 5.0
@@ -798,7 +875,9 @@ class JarvisLiveAssistant:
 
                 tool_call = getattr(response, "tool_call", None)
                 if tool_call and getattr(tool_call, "function_calls", None):
-                    asyncio.create_task(_execute_tool_batch(list(tool_call.function_calls)))
+                    t = asyncio.create_task(_execute_tool_batch(list(tool_call.function_calls)))
+                    active_tool_tasks.add(t)
+                    t.add_done_callback(active_tool_tasks.discard)
 
     def _drain_standby_queue(self) -> None:
         while not self._standby_queue.empty():

@@ -168,79 +168,88 @@ class INPUT(ctypes.Structure):
 
 
 # Dedicated strictly-typed x64 Win32 DLL handles (critical: untyped HWND(-1) fails on 64-bit Python!)
+_DLL_LOCK = threading.Lock()
 _U32: Any = None
 _K32: Any = None
 
 
 def _user32() -> Any:
     global _U32
-    if _U32 is None:
-        u = ctypes.WinDLL("user32", use_last_error=True)
-        u.IsWindow.argtypes = [wintypes.HWND]
-        u.IsWindow.restype = wintypes.BOOL
-        u.IsWindowVisible.argtypes = [wintypes.HWND]
-        u.IsWindowVisible.restype = wintypes.BOOL
-        u.IsIconic.argtypes = [wintypes.HWND]
-        u.IsIconic.restype = wintypes.BOOL
-        u.IsZoomed.argtypes = [wintypes.HWND]
-        u.IsZoomed.restype = wintypes.BOOL
-        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        u.ShowWindow.restype = wintypes.BOOL
-        u.GetForegroundWindow.argtypes = []
-        u.GetForegroundWindow.restype = wintypes.HWND
-        u.SetForegroundWindow.argtypes = [wintypes.HWND]
-        u.SetForegroundWindow.restype = wintypes.BOOL
-        u.BringWindowToTop.argtypes = [wintypes.HWND]
-        u.BringWindowToTop.restype = wintypes.BOOL
-        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-        u.GetWindowThreadProcessId.restype = wintypes.DWORD
-        u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-        u.AttachThreadInput.restype = wintypes.BOOL
-        u.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
-        u.AllowSetForegroundWindow.restype = wintypes.BOOL
-        u.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
-        u.SwitchToThisWindow.restype = None
-        u.SetWindowPos.argtypes = [
-            wintypes.HWND,
-            wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.UINT,
-        ]
-        u.SetWindowPos.restype = wintypes.BOOL
-        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
-        u.GetWindowRect.restype = wintypes.BOOL
-        u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
-        u.GetClientRect.restype = wintypes.BOOL
-        u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
-        u.ClientToScreen.restype = wintypes.BOOL
-        u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
-        u.MonitorFromWindow.restype = wintypes.HMONITOR
-        u.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
-        u.MonitorFromPoint.restype = wintypes.HMONITOR
-        u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
-        u.GetMonitorInfoW.restype = wintypes.BOOL
-        u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-        u.GetWindowTextLengthW.restype = ctypes.c_int
-        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        u.GetWindowTextW.restype = ctypes.c_int
-        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        u.PostMessageW.restype = wintypes.BOOL
-        u.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-        u.SetCursorPos.restype = wintypes.BOOL
-        _U32 = u
+    if _U32 is not None:
+        return _U32
+    with _DLL_LOCK:
+        if _U32 is None:
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            u.IsWindow.argtypes = [wintypes.HWND]
+            u.IsWindow.restype = wintypes.BOOL
+            u.IsWindowVisible.argtypes = [wintypes.HWND]
+            u.IsWindowVisible.restype = wintypes.BOOL
+            u.IsIconic.argtypes = [wintypes.HWND]
+            u.IsIconic.restype = wintypes.BOOL
+            u.IsZoomed.argtypes = [wintypes.HWND]
+            u.IsZoomed.restype = wintypes.BOOL
+            u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            u.ShowWindow.restype = wintypes.BOOL
+            u.GetForegroundWindow.argtypes = []
+            u.GetForegroundWindow.restype = wintypes.HWND
+            u.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u.SetForegroundWindow.restype = wintypes.BOOL
+            u.BringWindowToTop.argtypes = [wintypes.HWND]
+            u.BringWindowToTop.restype = wintypes.BOOL
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowThreadProcessId.restype = wintypes.DWORD
+            u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+            u.AttachThreadInput.restype = wintypes.BOOL
+            u.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+            u.AllowSetForegroundWindow.restype = wintypes.BOOL
+            u.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+            u.SwitchToThisWindow.restype = None
+            u.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            u.SetWindowPos.restype = wintypes.BOOL
+            u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+            u.GetWindowRect.restype = wintypes.BOOL
+            u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+            u.GetClientRect.restype = wintypes.BOOL
+            u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
+            u.ClientToScreen.restype = wintypes.BOOL
+            u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u.MonitorFromWindow.restype = wintypes.HMONITOR
+            u.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+            u.MonitorFromPoint.restype = wintypes.HMONITOR
+            u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+            u.GetMonitorInfoW.restype = wintypes.BOOL
+            u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+            u.GetWindowTextLengthW.restype = ctypes.c_int
+            u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u.GetWindowTextW.restype = ctypes.c_int
+            u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u.PostMessageW.restype = wintypes.BOOL
+            u.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+            u.SetCursorPos.restype = wintypes.BOOL
+            u.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+            u.GetCursorPos.restype = wintypes.BOOL
+            _U32 = u
     return _U32
 
 
 def _kernel32() -> Any:
     global _K32
-    if _K32 is None:
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.GetCurrentThreadId.argtypes = []
-        k.GetCurrentThreadId.restype = wintypes.DWORD
-        _K32 = k
+    if _K32 is not None:
+        return _K32
+    with _DLL_LOCK:
+        if _K32 is None:
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.GetCurrentThreadId.argtypes = []
+            k.GetCurrentThreadId.restype = wintypes.DWORD
+            _K32 = k
     return _K32
 
 
@@ -686,30 +695,140 @@ def get_client_center_screen(hwnd: int, y_ratio: float = 0.55) -> tuple[int, int
     return (int(pt.x), int(pt.y))
 
 
-def snap_window(hwnd: int, position: str) -> dict[str, Any]:
-    """Pixel-perfect DWM-compensated window snapping (left, right, top, bottom, center)."""
+def get_monitors_info() -> list[dict[str, Any]]:
+    """Return all physical monitors with spatial labels ('primary', 'left', 'right', 'top', 'bottom') & work area."""
+    if os.name != "nt":
+        return []
+    try:
+        u32 = _user32()
+        with mss.MSS() as sct:
+            raw_mons = list(sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors)
+        out: list[dict[str, Any]] = []
+        for idx, m in enumerate(raw_mons, start=1):
+            l, t, w, h = int(m["left"]), int(m["top"]), int(m["width"]), int(m["height"])
+            cx, cy = l + w // 2, t + h // 2
+            hmon = u32.MonitorFromPoint(POINT(cx, cy), MONITOR_DEFAULTTONEAREST)
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            is_primary = (l == 0 and t == 0)
+            work = {"left": l, "top": t, "right": l + w, "bottom": t + h, "width": w, "height": h}
+            if hmon and u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                is_primary = bool(mi.dwFlags & 1)
+                rc = mi.rcWork
+                work = {
+                    "left": int(rc.left),
+                    "top": int(rc.top),
+                    "right": int(rc.right),
+                    "bottom": int(rc.bottom),
+                    "width": int(rc.right - rc.left),
+                    "height": int(rc.bottom - rc.top),
+                }
+            pos_tags: list[str] = []
+            if is_primary:
+                pos_tags.append("primary")
+            if l < 0:
+                pos_tags.append("left")
+            elif l > 0:
+                pos_tags.append("right")
+            if t < 0:
+                pos_tags.append("top")
+            elif t > 0:
+                pos_tags.append("bottom")
+            out.append(
+                {
+                    "index": idx,
+                    "primary": is_primary,
+                    "label": "/".join(pos_tags) or f"monitor_{idx}",
+                    "left": l,
+                    "top": t,
+                    "width": w,
+                    "height": h,
+                    "work": work,
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def resolve_monitor(monitor_spec: str | int | None) -> dict[str, Any] | None:
+    """Resolve 'primary', 'left'/'gauche', 'right'/'droite', 'top'/'haut', 'bottom'/'bas', or 1-based index."""
+    mons = get_monitors_info()
+    if not mons:
+        return None
+    if monitor_spec is None:
+        return next((m for m in mons if m["primary"]), mons[0])
+    s = str(monitor_spec).strip().lower()
+    if s.isdigit():
+        idx = int(s)
+        return next((m for m in mons if m["index"] == idx), mons[0])
+    if s in ("primary", "principal", "main", "laptop"):
+        return next((m for m in mons if m["primary"]), mons[0])
+    if s in ("left", "gauche"):
+        return min(mons, key=lambda m: m["left"])
+    if s in ("right", "droite"):
+        return max(mons, key=lambda m: m["left"] + m["width"])
+    if s in ("top", "haut", "up", "dessus"):
+        return min(mons, key=lambda m: m["top"])
+    if s in ("bottom", "bas", "down"):
+        return max(mons, key=lambda m: m["top"] + m["height"])
+    return next((m for m in mons if m["primary"]), mons[0])
+
+
+def get_monitor_box_for_window(hwnd: int | None = None, *, use_cursor: bool = False) -> dict[str, int]:
+    """Return physical mss grab box for the monitor containing hwnd (or cursor), falling back to primary."""
+    try:
+        u32 = _user32()
+        hmon = None
+        if use_cursor and os.name == "nt":
+            pt = POINT()
+            if u32.GetCursorPos(ctypes.byref(pt)):
+                hmon = u32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        if not hmon and hwnd and os.name == "nt" and u32.IsWindow(hwnd):
+            hmon = u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if hmon and os.name == "nt":
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                rc = mi.rcMonitor
+                w, h = int(rc.right - rc.left), int(rc.bottom - rc.top)
+                if w > 0 and h > 0:
+                    return {"left": int(rc.left), "top": int(rc.top), "width": w, "height": h}
+        with mss.MSS() as sct:
+            m = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            return {"left": int(m["left"]), "top": int(m["top"]), "width": int(m["width"]), "height": int(m["height"])}
+    except Exception:
+        return {"left": 0, "top": 0, "width": 1920, "height": 1080}
+
+
+def snap_window(hwnd: int, position: str, monitor: str | int | None = None) -> dict[str, Any]:
+    """Pixel-perfect DWM-compensated window snapping across ANY monitor (left/right/top/bottom/center/move_to_monitor)."""
     if not hwnd or os.name != "nt":
         return {"ok": False, "error": "Handle fenêtre invalide."}
     u32 = _user32()
     if not u32.IsWindow(hwnd):
         return {"ok": False, "error": "Fenêtre inexistante."}
 
-    # Restore first if maximized/minimized
     if u32.IsZoomed(hwnd) or u32.IsIconic(hwnd):
         u32.ShowWindow(hwnd, SW_RESTORE)
-        time.sleep(0.06)
+        time.sleep(0.05)
 
-    hmon = u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-    mi = MONITORINFO()
-    mi.cbSize = ctypes.sizeof(MONITORINFO)
-    if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-        return {"ok": False, "error": "Impossible de lire la zone de travail du moniteur."}
+    mon_info = resolve_monitor(monitor) if monitor is not None else None
+    if mon_info is not None:
+        wk = mon_info["work"]
+        w_left, w_top, work_w, work_h = wk["left"], wk["top"], wk["width"], wk["height"]
+        mon_label = mon_info["label"]
+    else:
+        hmon = u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return {"ok": False, "error": "Impossible de lire la zone de travail du moniteur."}
+        work = mi.rcWork
+        w_left, w_top = int(work.left), int(work.top)
+        work_w, work_h = int(work.right - work.left), int(work.bottom - work.top)
+        mon_label = "current"
 
-    work = mi.rcWork
-    work_w = work.right - work.left
-    work_h = work.bottom - work.top
-
-    # Measure invisible Win11 DWM shadow borders (~7-8px) to avoid ugly gaps when snapping
     win_rect = RECT()
     ext_rect = RECT()
     pad_l = pad_t = pad_r = pad_b = 0
@@ -726,16 +845,18 @@ def snap_window(hwnd: int, position: str) -> dict[str, Any]:
     half_w = work_w // 2
     half_h = work_h // 2
     if position == "snap_left":
-        x, y, w, h = work.left, work.top, half_w, work_h
+        x, y, w, h = w_left, w_top, half_w, work_h
     elif position == "snap_right":
-        x, y, w, h = work.left + half_w, work.top, work_w - half_w, work_h
+        x, y, w, h = w_left + half_w, w_top, work_w - half_w, work_h
     elif position == "snap_top":
-        x, y, w, h = work.left, work.top, work_w, half_h
+        x, y, w, h = w_left, w_top, work_w, half_h
     elif position == "snap_bottom":
-        x, y, w, h = work.left, work.top + half_h, work_w, work_h - half_h
+        x, y, w, h = w_left, w_top + half_h, work_w, work_h - half_h
     elif position == "center":
         cw, ch = int(work_w * 0.72), int(work_h * 0.80)
-        x, y, w, h = work.left + (work_w - cw) // 2, work.top + (work_h - ch) // 2, cw, ch
+        x, y, w, h = w_left + (work_w - cw) // 2, w_top + (work_h - ch) // 2, cw, ch
+    elif position == "move_to_monitor":
+        x, y, w, h = w_left, w_top, work_w, work_h
     else:
         return {"ok": False, "error": f"Position de snap inconnue : '{position}'"}
 
@@ -747,22 +868,15 @@ def snap_window(hwnd: int, position: str) -> dict[str, Any]:
             y - pad_t,
             w + pad_l + pad_r,
             h + pad_t + pad_b,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_SHOWWINDOW,
         )
     )
-    after = RECT()
-    u32.GetWindowRect(hwnd, ctypes.byref(after))
     return {
         "ok": ok,
         "verified": ok,
         "hwnd": hwnd,
         "position": position,
-        "rect_after": {
-            "left": after.left,
-            "top": after.top,
-            "width": after.right - after.left,
-            "height": after.bottom - after.top,
-        },
+        "monitor": mon_label,
     }
 
 

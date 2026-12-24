@@ -303,6 +303,14 @@ def act_on_ref(
             return ["focus", qualified_ref], None
         if act == "toggle":
             return ["toggle", qualified_ref], None
+        if act == "check":
+            return ["check", qualified_ref], None
+        if act == "uncheck":
+            return ["uncheck", qualified_ref], None
+        if act == "expand":
+            return ["expand", qualified_ref], None
+        if act == "collapse":
+            return ["collapse", qualified_ref], None
         if act == "select":
             return ["select", qualified_ref], None
         if act == "set_value":
@@ -326,3 +334,62 @@ def act_on_ref(
         else:
             res = run_command(cmd_args, stdin_text=stdin_val, headed=True, timeout=timeout)
     return res
+
+
+def find_elements(
+    *,
+    name: str | None = None,
+    role: str | None = None,
+    window_id: str | None = None,
+    app: str | None = None,
+    first: bool = True,
+    timeout: float = 1.5,
+) -> dict[str, Any]:
+    """Targeted `agent-desktop find` without dumping the entire UI tree (~70-90% fewer tokens!)."""
+    args = ["find"]
+    if window_id:
+        args.extend(["--window-id", window_id])
+    elif app:
+        args.extend(["--app", app])
+    if role:
+        args.extend(["--role", role])
+    if name:
+        args.extend(["--name", name])
+    if first:
+        args.append("--first")
+    return run_command(args, timeout=timeout)
+
+
+def run_batch(
+    commands: list[dict[str, Any]],
+    *,
+    stop_on_error: bool = True,
+    headed: bool = False,
+    timeout: float = 6.0,
+) -> dict[str, Any]:
+    """Execute a multi-step UI batch in a single Rust spawn (UFO2 speculative multi-action pattern)."""
+    if not commands:
+        return {"ok": False, "error": {"code": "EMPTY_BATCH", "message": "Liste d'actions batch vide."}}
+    args = ["batch", json.dumps(commands, ensure_ascii=False)]
+    if stop_on_error:
+        args.append("--stop-on-error")
+    return run_command(args, headed=headed, timeout=timeout)
+
+
+def list_notifications(limit: int = 10, timeout: float = 2.0) -> dict[str, Any]:
+    """Read Windows 11 Notification Center entries natively via agent-desktop."""
+    res = run_command(["list-notifications"], timeout=timeout)
+    if not res.get("ok"):
+        return {"ok": False, "verified": False, "error": str(res.get("error") or "Impossible de lire les notifications.")}
+    data = res.get("data")
+    items = data if isinstance(data, list) else []
+    compact = [
+        {
+            "app": str(it.get("app") or it.get("app_name") or "")[:40],
+            "title": str(it.get("title") or "")[:70],
+            "body": str(it.get("body") or it.get("text") or "")[:120],
+        }
+        for it in items[: max(1, min(int(limit or 10), 20))]
+        if isinstance(it, dict)
+    ]
+    return {"ok": True, "verified": True, "count": len(compact), "notifications": compact}

@@ -24,7 +24,12 @@ from PIL import Image as PILImage
 
 from tools.browser_window import list_browser_tabs
 from tools.system_control import audio_control, brightness_control
-from tools.win32_input import enumerate_windows, get_foreground_window_info
+from tools.win32_input import (
+    enumerate_windows,
+    get_foreground_window_info,
+    get_monitor_box_for_window,
+    get_monitors_info,
+)
 
 FAST_MODELS = ("gemini-3.5-flash-lite", "gemini-4-helium")
 THINKING_MODELS = ("gemini-4-helium", "gemini-3.5-flash-lite")
@@ -49,11 +54,23 @@ def _get_genai_client(api_key: str) -> Any:
         return _GENAI_CLIENT
 
 
-def _capture_high_res_jpeg(max_width: int = 1280, quality: int = 70) -> bytes | None:
+def _capture_high_res_jpeg(
+    max_width: int = 1280,
+    quality: int = 70,
+    monitor: str = "active",
+) -> bytes | None:
+    """Multi-monitor aware screenshot capture: defaults to the monitor containing the active foreground window!"""
     try:
+        fg = get_foreground_window_info()
+        hwnd = int(fg.get("hwnd") or 0)
         with mss.MSS() as sct:
-            idx = 1 if len(sct.monitors) > 1 else 0
-            shot = sct.grab(sct.monitors[idx])
+            if monitor == "all":
+                box = sct.monitors[0]
+            elif monitor == "cursor":
+                box = get_monitor_box_for_window(hwnd, use_cursor=True)
+            else:
+                box = get_monitor_box_for_window(hwnd, use_cursor=False)
+            shot = sct.grab(box)
             img = PILImage.frombytes("RGB", shot.size, shot.rgb)
             if img.width > max_width:
                 ratio = max_width / float(img.width)
@@ -123,7 +140,7 @@ def deep_think_and_research(
                 "system_instruction": sys_inst,
                 "input": input_parts,
                 "store": False,
-                "timeout": 15.0,
+                "timeout": 20.0 if model == "gemini-4-helium" else 12.0,
             }
             if try_search:
                 kwargs["tools"] = [{"type": "google_search"}]
@@ -186,7 +203,8 @@ def verify_screen_visual(expectation: str) -> dict[str, Any]:
         return {"ok": False, "verified": False, "error": "GEMINI_API_KEY non configurée."}
 
     fg = get_foreground_window_info()
-    jpg = _capture_high_res_jpeg(max_width=1280, quality=72)
+    # Capture the monitor containing the active window (fixes triple-screen primary-only blind spot!)
+    jpg = _capture_high_res_jpeg(max_width=1280, quality=72, monitor="active")
     if not jpg:
         return {"ok": False, "verified": False, "error": "Impossible de capturer l'écran."}
 
@@ -283,9 +301,12 @@ def get_workspace_context(doc_controller: Any | None = None) -> dict[str, Any]:
         for t in raw_tabs
     ]
 
+    mons = [f"#{m['index']}({m['label']},{m['width']}x{m['height']})" for m in get_monitors_info()]
+
     return {
         "ok": True,
         "verified": True,
+        "monitors": mons,
         "active_window": fg,
         "open_windows": compact_wins,
         "off_screen_windows": [w["title"][:50] for w in wins if w.get("off_screen")],

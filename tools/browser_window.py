@@ -273,15 +273,32 @@ def window_action(
     action: str,
     title_substring: str | None = None,
     hwnd: int | None = None,
+    monitor: str | int | None = None,
 ) -> dict[str, Any]:
-    """Verified Win32 window control with automatic off-screen rescue & background-tab fallback."""
+    """Verified Win32 multi-monitor window control with off-screen rescue & background-tab fallback."""
     act = (action or "focus").strip().lower()
     win = _find_window(title_substring=title_substring, hwnd=hwnd)
 
-    # Smart fallback: if user asks to focus/show a page or doc that is in a BACKGROUND BROWSER TAB!
-    if (not win or not win.get("hwnd")) and title_substring and act in ("focus", "bring_to_primary", "maximize"):
+    # Smart fallback: if user asks to focus/show/snap a page or doc that is in a BACKGROUND BROWSER TAB!
+    if (not win or not win.get("hwnd")) and title_substring and act in (
+        "focus",
+        "bring_to_primary",
+        "maximize",
+        "move_to_monitor",
+        "snap_left",
+        "snap_right",
+        "snap_top",
+        "snap_bottom",
+        "center",
+    ):
         tab_res = switch_browser_tab(title_substring)
         if tab_res.get("ok"):
+            if act in ("move_to_monitor", "snap_left", "snap_right", "snap_top", "snap_bottom", "center"):
+                bwin = _find_browser_window()
+                if bwin and bwin.get("hwnd"):
+                    snap_res = snap_window(int(bwin["hwnd"]), act, monitor=monitor)
+                    snap_res["tab_selected"] = tab_res.get("tab_selected")
+                    return snap_res
             return tab_res
         return {
             "ok": False,
@@ -311,9 +328,9 @@ def window_action(
             "active_window": get_foreground_window_info(),
         }
 
-    if act in ("snap_left", "snap_right", "snap_top", "snap_bottom", "center"):
-        focus_window_safe(target_hwnd, ensure_on_screen=True)
-        res = snap_window(target_hwnd, act)
+    if act in ("move_to_monitor", "snap_left", "snap_right", "snap_top", "snap_bottom", "center"):
+        focus_window_safe(target_hwnd, ensure_on_screen=(monitor is None))
+        res = snap_window(target_hwnd, act, monitor=monitor)
         res["title"] = win.get("title", "")
         return res
 
